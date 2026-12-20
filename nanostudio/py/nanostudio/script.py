@@ -51,6 +51,27 @@ def _part_call(p):
     return [f"m.{method}("] + [f"    {a}," for a in args] + [")"]
 
 
+def _material_call(mat):
+    args = [repr(mat["id"]), f"name={mat['name']!r}", f"category={mat['category']!r}", f"color={mat['color']!r}"]
+    if mat.get("formula") and mat["formula"] != mat["id"]:
+        args.append(f"formula={mat['formula']!r}")
+    for k, v in mat.get("props", {}).items():
+        args.append(f"{k}={_num(v)}")
+    odd = {}
+    for k, e in mat.get("extra", {}).items():
+        value = f"({_num(e['value'])}, {e['unit']!r})" if e.get("unit") else _num(e["value"])
+        if k.isidentifier() and k not in ("id", "name", "category", "color", "formula", "about"):
+            args.append(f"{k}={value}")
+        else:
+            odd[k] = value
+    if odd:
+        args.append("**{" + ", ".join(f"{k!r}: {v}" for k, v in odd.items()) + "}")
+    if mat.get("about"):
+        args.append(f"about={mat['about']!r}")
+    call = f"ns.define_material({', '.join(args)})"
+    return [call] if len(call) <= 120 else ["ns.define_material("] + [f"    {a}," for a in args] + [")"]
+
+
 def model_to_script(model):
     d = model.to_dict()
     lines = [
@@ -64,6 +85,11 @@ def model_to_script(model):
         names = {o[0]: o[1] for o in TEMPLATES.get(d["template"], {}).get("options", [])}
         opts = ", ".join(f"{names.get(k, k)}={v}" for k, v in (d.get("templateOptions") or {}).items())
         lines.append(f"# Started from the {d['template']!r} template{f' ({opts})' if opts else ''}.")
+    if d.get("materials"):
+        lines.append("# Materials from a database (loaded where this model was made)")
+        for mat in d["materials"]:
+            lines += _material_call(mat)
+        lines.append("")
     lines += [f"m = ns.Model({d['name']!r})", ""]
     for p in d["parts"]:
         lines += _part_call(p)

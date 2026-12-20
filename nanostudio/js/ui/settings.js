@@ -1,7 +1,7 @@
 // Settings window: shows the properties of the node selected in the Model Builder.
 import { h, fmtNum, fmtInt, fmtSci, fmtInput, parseNum, round, clamp } from '../util.js';
 import { ICONS, matIcon } from './icons.js';
-import { MATERIALS, MATERIAL_MAP, PROPS, CATEGORY_LABEL, isSemiconductor } from '../materials.js';
+import { MATERIALS, MATERIAL_MAP, PROPS, CATEGORY_LABEL, isSemiconductor, materialSources } from '../materials.js';
 import { PART_TYPES, partBox, partVolume, modelBox, boxDiagonal } from '../geometry.js';
 import { sweepLength } from '../section.js';
 import { TEMPLATES } from '../templates.js';
@@ -19,7 +19,7 @@ export class Settings {
     this.closed = new Set();
     this.pending = false;
     const rr = () => this.schedule();
-    for (const evt of ['model', 'tree', 'selection', 'mesh']) store.on(evt, rr);
+    for (const evt of ['model', 'tree', 'selection', 'mesh', 'materials']) store.on(evt, rr);
     store.on('view', (p) => { if ('meshColor' in p || 'colorBy' in p || 'attach' in p || 'isolate' in p) rr(); });
     store.on('livemove', (m) => this.liveMove(m));
     this.render();
@@ -356,18 +356,56 @@ export class Settings {
     const banner = h('div', { class: 'callout' }, sel
       ? ['Click a material to assign it to ', h('b', null, sel.name), '.']
       : 'Select a solid in the Graphics window, then click a material to assign it. With nothing selected, a click opens the material’s properties.');
+    const sources = materialSources();
+    const used = new Set(s.parts.map((p) => p.material));
+    const sample = (ext) => h('a', { class: 'link', href: new URL(`../../materials/sample_materials.${ext}`, import.meta.url).href, download: `sample_materials.${ext}` }, `sample .${ext}`);
     return [
-      this.head(ICONS.materials, 'Materials', 'Material library'),
+      this.head(ICONS.materials, 'Materials', `Material library · ${MATERIALS.length} materials`),
       h('div', { class: 'pad' }, banner),
+      this.sec('Material Databases',
+        h('p', { class: 'note strong' }, 'Add materials from a database file: JSON or CSV, one material per entry or row with its descriptors (permittivity, band gap, mobilities, work function, …). Loaded materials stay in this browser and are saved inside any model that uses them.'),
+        h('div', { class: 'btn-row' },
+          this.btn('Load Database…', () => this.actions.loadMaterialDb(), { icon: 'database', cls: 'primary' }),
+          this.btn('Export Library', () => this.actions.exportMaterialDb(), { icon: 'export', disabled: !sources.length })),
+        this.dropZone(),
+        h('p', { class: 'note' }, 'Formats: ', sample('json'), ' · ', sample('csv'), '. Columns may carry units, e.g. “Eg (eV)”; unknown numeric columns are kept as extra descriptors.'),
+        sources.length ? this.table(['Database', 'Materials', ''], sources.map(({ source, materials }) => {
+          const removable = materials.filter((m) => !used.has(m.id)).map((m) => m.id);
+          return h('tr', null,
+            h('td', null, h('b', null, source)),
+            h('td', null, materials.map((m) => m.id).join(', ')),
+            h('td', { class: 'v' }, h('button', {
+              class: 'link', type: 'button', disabled: !removable.length,
+              title: removable.length ? 'Remove the materials no part uses' : 'All of these are used by the model',
+              onclick: () => s.removeMaterials(removable),
+            }, 'Remove')));
+        }), 'dbtable') : null),
       ...Object.entries(CATEGORY_LABEL).map(([cat, label]) =>
         this.sec(label, h('div', { class: 'matgrid' }, MATERIALS.filter((m) => m.category === cat).map((m) =>
           h('button', {
-            class: 'matcard' + (sel && sel.material === m.id ? ' current' : ''), type: 'button', title: m.about,
+            class: 'matcard' + (sel && sel.material === m.id ? ' current' : ''), type: 'button',
+            title: m.custom ? `${m.name} — from ${m.source}` : m.about,
             onclick: () => (sel ? s.assignMaterial(sel.id, m.id) : s.setTreeNode('mat:' + m.id)),
           },
           h('span', { class: 'mc-icon', html: matIcon(m.color) }),
-          h('span', { class: 'mc-text' }, h('b', null, m.formula), h('span', null, m.name))))))),
+          h('span', { class: 'mc-text' }, h('b', null, m.formula, m.custom ? h('i', { class: 'dbtag' }, 'DB') : null), h('span', null, m.name))))))),
     ];
+  }
+
+  /** Drop JSON / CSV database files here to load them. */
+  dropZone() {
+    const z = h('div', { class: 'dropzone' }, 'Drop .json or .csv database files here');
+    z.addEventListener('dragover', (e) => { e.preventDefault(); z.classList.add('over'); });
+    z.addEventListener('dragleave', () => z.classList.remove('over'));
+    z.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      z.classList.remove('over');
+      for (const f of e.dataTransfer.files) {
+        if (/\.(json|csv)$/i.test(f.name)) this.store.loadMaterialDb(await f.text(), f.name);
+        else this.store.log(`${f.name}: material databases are .json or .csv files.`, 'warn');
+      }
+    });
+    return z;
   }
 
   materialView(id) {
@@ -380,12 +418,18 @@ export class Settings {
       h('option', { value: '' }, 'Add a domain…'),
       others.map((p) => h('option', { value: p.id }, `${s.indexOf(p.id) + 1} · ${p.name}`)));
     return [
-      this.head(matIcon(m.color), m.name, `${m.formula} · ${CATEGORY_LABEL[m.category]}`),
-      this.sec('About', h('p', { class: 'note strong' }, m.about)),
-      this.sec('Material Contents', this.table(['Property', 'Symbol', 'Value', 'Unit'],
-        PROPS.filter((pr) => m.props[pr.key] != null).map((pr) => h('tr', null,
-          h('td', null, pr.label), h('td', { html: pr.sym }), h('td', { class: 'v' }, fmtNum(m.props[pr.key])), h('td', { class: 'u' }, pr.unit)))),
-        h('p', { class: 'note' }, 'Typical room-temperature values for teaching.')),
+      this.head(matIcon(m.color), m.name, `${m.formula} · ${CATEGORY_LABEL[m.category]}${m.custom ? ` · from ${m.source}` : ''}`),
+      m.about || m.custom ? this.sec('About',
+        m.about ? h('p', { class: 'note strong' }, m.about) : null,
+        m.custom ? h('p', { class: 'note' }, `Loaded from the database ${m.source} (id “${m.id}”).`) : null) : null,
+      this.sec('Material Contents', this.table(['Property', 'Symbol', 'Value', 'Unit'], [
+        ...PROPS.filter((pr) => m.props[pr.key] != null).map((pr) => h('tr', null,
+          h('td', null, pr.label), h('td', { html: pr.sym }), h('td', { class: 'v' }, fmtNum(m.props[pr.key], 6)), h('td', { class: 'u' }, pr.unit))),
+        ...Object.values(m.extra || {}).map((e) => h('tr', null,
+          h('td', null, e.label), h('td', null, ''), h('td', { class: 'v' }, fmtNum(e.value, 6)), h('td', { class: 'u' }, e.unit))),
+      ]),
+        !Object.keys(m.props).length && !Object.keys(m.extra || {}).length ? h('p', { class: 'note' }, 'No descriptors given.') : null,
+        h('p', { class: 'note' }, m.custom ? 'Values as given in the database file.' : 'Typical room-temperature values for teaching.')),
       this.sec('Geometric Entity Selection',
         users.length
           ? h('div', { class: 'chips' }, users.map((p) => h('button', {
@@ -393,6 +437,9 @@ export class Settings {
           }, h('i', { style: { background: m.color } }), `${s.indexOf(p.id) + 1} · ${p.name}`)))
           : h('p', { class: 'note' }, 'This material is not assigned to any domain.'),
         others.length ? h('div', { class: 'field-wide' }, add) : null),
+      m.custom ? h('div', { class: 'btn-row pad' },
+        this.btn('Remove from Library', () => { if (s.removeMaterials([m.id])) s.setTreeNode('materials'); },
+          { icon: 'trash', cls: 'danger', disabled: !!users.length, title: users.length ? 'Used by the model' : '' })) : null,
     ];
   }
 
@@ -578,6 +625,8 @@ export class Settings {
       this.sec('Editing Parts', ref([
         ['p = m["Gate"]   m[3]   for p in m: …', 'A part by name or domain number; loop over parts'],
         ['p.material = "HfO2"', 'Any id from the material library'],
+        ['ns.load_materials("db.csv")   ns.load_materials("db.json")', 'Add materials from a database file'],
+        ['ns.define_material("SiGe", category="semiconductor", Eg=0.95, me_eff=(0.2, "m0"))', 'Add one material in a script'],
         ['p.doping = ns.n_type(1e20)   ns.p_type(1e16)   ns.intrinsic()', 'Doping in cm⁻³'],
         ['p.center = (0, 0, 10)   p.move(dz=2)', 'Position in nm'],
         ['p.size = (20, 8, 20)   p.corner_radius = 2', 'Block size and rounding'],

@@ -127,7 +127,7 @@ export class PythonPanel {
     if (!this.confirmDiscard()) return;
     this.setStatus('Writing the model as Python…');
     try {
-      const code = await this.api.py.exportScript(JSON.stringify(this.api.store.model));
+      const code = await this.api.py.exportScript(JSON.stringify(this.api.store.exportModel()));
       const name = `${this.api.store.model.name}.py`;
       this.setScript(name, code, true);
       this.setStatus('Model written as a script. Run it to rebuild the model.');
@@ -147,7 +147,7 @@ export class PythonPanel {
     this.setStatus(this.api.py.loaded ? 'Running…' : 'Starting Python…');
     const t0 = performance.now();
     try {
-      const r = await this.api.py.run(this.editor.value, JSON.stringify(this.api.store.model), this.filename);
+      const r = await this.api.py.run(this.editor.value, JSON.stringify(this.api.store.exportModel()), this.filename, this.api.materials());
       const secs = ((performance.now() - t0) / 1000).toFixed(1);
       this.setStatus(`Finished in ${secs} s`);
       if (r.model) {

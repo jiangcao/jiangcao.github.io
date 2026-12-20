@@ -100,3 +100,101 @@ export const MATERIALS = [
 export const MATERIAL_MAP = Object.fromEntries(MATERIALS.map((m) => [m.id, m]));
 
 export const isSemiconductor = (id) => MATERIAL_MAP[id]?.category === 'semiconductor';
+
+// ---------------------------------------------------------------- custom materials
+// Materials loaded from database files join MATERIALS / MATERIAL_MAP (both updated in place,
+// so every module sees them). They are kept in this browser, and a model that uses them
+// carries their definitions in its file (see Store.exportModel).
+
+export const BUILTIN_IDS = new Set(MATERIALS.map((m) => m.id));
+const LS_KEY = 'nanostudio.materials.v1';
+const PROP_KEYS = new Set(PROPS.map((p) => p.key));
+const listeners = new Set();
+
+/** Call fn() whenever the library changes. */
+export const onMaterialsChange = (fn) => listeners.add(fn);
+const changed = () => listeners.forEach((fn) => fn());
+
+/** A stored custom material checked field by field; null if it cannot be used. */
+export function sanitizeMaterial(m) {
+  if (!m || typeof m !== 'object') return null;
+  const id = String(m.id || '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.+\-()]{0,39}$/.test(id)) return null;
+  const category = ['semiconductor', 'dielectric', 'conductor', 'gas'].includes(m.category) ? m.category : 'dielectric';
+  const props = {};
+  for (const [k, v] of Object.entries(m.props || {})) if (PROP_KEYS.has(k) && Number.isFinite(+v)) props[k] = +v;
+  const extra = {};
+  for (const [k, e] of Object.entries(m.extra || {})) {
+    if (e && Number.isFinite(+e.value)) extra[k] = { label: String(e.label || k), value: +e.value, unit: String(e.unit || '') };
+  }
+  return {
+    id, name: String(m.name || id).slice(0, 80), formula: String(m.formula || id).slice(0, 40), category,
+    color: /^#[0-9a-f]{6}$/i.test(m.color) ? m.color : '#9aa4b2',
+    props, extra, about: String(m.about || '').slice(0, 600), source: String(m.source || 'database'), custom: true,
+  };
+}
+
+/**
+ * Add custom materials to the library (same id as an earlier custom material: replaced).
+ * Ids of built-in materials are refused. Returns { added, updated, skipped: [{id, reason}] }.
+ */
+export function registerMaterials(list, { persist = true } = {}) {
+  const out = { added: [], updated: [], skipped: [] };
+  for (const raw of list) {
+    const m = sanitizeMaterial(raw);
+    if (!m) { out.skipped.push({ id: raw?.id || '?', reason: 'invalid entry' }); continue; }
+    if (BUILTIN_IDS.has(m.id)) { out.skipped.push({ id: m.id, reason: 'same id as a built-in material' }); continue; }
+    const i = MATERIALS.findIndex((x) => x.id === m.id);
+    if (i >= 0) {
+      MATERIALS[i] = m;
+      out.updated.push(m.id);
+    } else {
+      MATERIALS.push(m);
+      out.added.push(m.id);
+    }
+    MATERIAL_MAP[m.id] = m;
+  }
+  if (out.added.length || out.updated.length) {
+    if (persist) saveLibrary();
+    changed();
+  }
+  return out;
+}
+
+/** Remove custom materials by id. */
+export function removeMaterials(ids) {
+  let n = 0;
+  for (const id of ids) {
+    const i = MATERIALS.findIndex((m) => m.id === id && m.custom);
+    if (i < 0) continue;
+    MATERIALS.splice(i, 1);
+    delete MATERIAL_MAP[id];
+    n++;
+  }
+  if (n) { saveLibrary(); changed(); }
+  return n;
+}
+
+export const customMaterials = () => MATERIALS.filter((m) => m.custom);
+
+/** Custom materials grouped by the file they came from: [{ source, materials }]. */
+export function materialSources() {
+  const groups = new Map();
+  for (const m of customMaterials()) {
+    if (!groups.has(m.source)) groups.set(m.source, []);
+    groups.get(m.source).push(m);
+  }
+  return [...groups].map(([source, materials]) => ({ source, materials }));
+}
+
+function saveLibrary() {
+  try { localStorage.setItem(LS_KEY, JSON.stringify(customMaterials())); } catch { /* storage full or unavailable */ }
+}
+
+/** Restore the custom materials saved in this browser. */
+export function loadLibrary() {
+  try {
+    const list = JSON.parse(localStorage.getItem(LS_KEY) || '[]');
+    if (Array.isArray(list)) registerMaterials(list, { persist: false });
+  } catch { /* ignore a damaged entry */ }
+}

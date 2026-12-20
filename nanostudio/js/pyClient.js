@@ -47,8 +47,8 @@ export class PyClient {
   }
 
   /** Run a workflow script. current: the app's model (JSON text) for ns.current(). */
-  run(code, current, filename) {
-    return this.call({ type: 'run', code, current, filename });
+  run(code, current, filename, materials = '[]') {
+    return this.call({ type: 'run', code, current, filename, materials });
   }
 
   /** Python workflow script that rebuilds the given model (JSON text). */

@@ -10,6 +10,7 @@ import json
 import math
 import warnings
 
+from . import materials as _materials
 from .materials import MATERIALS, check_material, is_semiconductor
 from .templates import TEMPLATES, TEMPLATE_ALIASES, template_options
 
@@ -189,10 +190,13 @@ def current():
     return Model.from_json(_AppState.current_json)
 
 
-def _reset_app_state(current_json=None):
+def _reset_app_state(current_json=None, materials_json="[]"):
     _AppState.shown = None
     _AppState.last = None
     _AppState.current_json = current_json
+    # the app's material library (materials loaded from databases there)
+    _materials.CUSTOM.clear()
+    _materials.register(json.loads(materials_json or "[]"), quiet=True)
 
 
 def _app_result():
@@ -487,6 +491,8 @@ class Model:
         """Model from the app's file format (a dict)."""
         if not isinstance(data, dict) or not isinstance(data.get("parts"), list):
             raise ValueError("not a NanoStudio model (missing 'parts')")
+        if isinstance(data.get("materials"), list):  # definitions of the database materials it uses
+            _materials.register(data["materials"], quiet=True)
         m = cls(data.get("name", "Device"))
         m._data["template"] = data.get("template")
         m._data["templateOptions"] = dict(data.get("templateOptions") or {})
@@ -501,7 +507,7 @@ class Model:
                 "id": str(p.get("id") or f"p{len(m._data['parts']) + 1}"),
                 "name": str(p.get("name") or PART_TYPES[type_]["label"]),
                 "type": type_, "params": {k: _clean(v) for k, v in params.items()},
-                "material": p.get("material") if p.get("material") in MATERIALS else "Si",
+                "material": p.get("material") if p.get("material") in _materials.all_materials() else "Si",
                 "doping": _doping(p.get("doping")), "visible": p.get("visible", True) is not False,
             })
         ids = [int("".join(c for c in p["id"] if c.isdigit()) or 0) for p in m._data["parts"]]
@@ -651,12 +657,24 @@ class Model:
         return f"<Model {self.name!r}: {len(self)} parts>"
 
     # files ----------------------------------------------------------------
+    def used_materials(self):
+        """Definitions of the database (non-built-in) materials this model uses."""
+        ids = []
+        for p in self._data["parts"]:
+            if p["material"] in _materials.CUSTOM and p["material"] not in ids:
+                ids.append(p["material"])
+        return [json.loads(json.dumps(_materials.CUSTOM[i])) for i in ids]
+
     def to_dict(self):
-        """The model in the app's file format."""
-        return json.loads(json.dumps(self._data))
+        """The model in the app's file format (with the definitions of any database materials it uses)."""
+        d = json.loads(json.dumps(self._data))
+        used = self.used_materials()
+        if used:
+            d["materials"] = used
+        return d
 
     def to_json(self, indent=None):
-        return json.dumps(self._data, indent=indent)
+        return json.dumps(self.to_dict(), indent=indent)
 
     def save(self, path):
         """Save as a .nano.json file that the app opens with File > Open."""

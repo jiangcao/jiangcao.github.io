@@ -6,7 +6,8 @@ import { SIZE_PRESETS } from './mesher.js';
 import { MeshClient } from './meshClient.js';
 import { PyClient } from './pyClient.js';
 import { PythonPanel, EXAMPLES } from './ui/pythonPanel.js';
-import { MATERIALS, MATERIAL_MAP, CATEGORY_LABEL } from './materials.js';
+import { MATERIALS, MATERIAL_MAP, CATEGORY_LABEL, customMaterials } from './materials.js';
+import { toDbJson } from './materialDb.js';
 import { TEMPLATES } from './templates.js';
 import { PART_TYPES } from './geometry.js';
 import { ICONS, matIcon } from './ui/icons.js';
@@ -92,7 +93,7 @@ function clearMesh() {
 }
 
 function saveFile() {
-  const blob = new Blob([JSON.stringify(store.model, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(store.exportModel(), null, 2)], { type: 'application/json' });
   download(`${store.model.name}.nano.json`, blob);
   store.log(`Saved model as ${store.model.name}.nano.json.`, 'ok');
 }
@@ -269,12 +270,14 @@ const defs = {
       })),
     ]),
   },
-  ...Object.fromEntries(MATERIALS.map((m) => [
-    'mat:' + m.id, {
-      label: m.formula, icon: () => matIcon(m.color), title: `${m.name} — ${m.about}`,
-      run: () => assignToSelection(m.id), active: () => store.selected?.material === m.id,
-    },
-  ])),
+  loadDb: {
+    label: 'Load Database', icon: 'database', title: 'Add materials from a JSON or CSV database file',
+    run: () => loadMaterialDb(),
+  },
+  exportDb: {
+    label: 'Export Library', icon: 'export', title: 'Save the loaded materials as a JSON database',
+    run: () => exportMaterialDb(), enabled: () => customMaterials().length > 0,
+  },
   library: { label: 'Library', icon: 'materials', title: 'Browse the material library', run: () => store.setTreeNode('materials') },
 
   // mesh
@@ -314,7 +317,33 @@ const defs = {
   },
 };
 
-const byCat = (cat) => MATERIALS.filter((m) => m.category === cat).map((m) => 'mat:' + m.id);
+/** Ribbon button for a material (created on demand, so loaded materials get one too). */
+function matDef(m) {
+  const key = 'mat:' + m.id;
+  defs[key] = {
+    label: m.formula, icon: () => matIcon(MATERIAL_MAP[m.id]?.color || m.color),
+    title: `${m.name}${m.custom ? ` (from ${m.source})` : ''} — ${m.about || CATEGORY_LABEL[m.category]}`,
+    run: () => assignToSelection(m.id), active: () => store.selected?.material === m.id,
+  };
+  return key;
+}
+const byCat = (cat) => MATERIALS.filter((m) => m.category === cat).map(matDef);
+
+function loadMaterialDb() {
+  const input = $('#material-db-input');
+  input.value = '';
+  input.onchange = async () => {
+    for (const file of input.files) store.loadMaterialDb(await file.text(), file.name);
+    store.setTreeNode('materials');
+  };
+  input.click();
+}
+
+function exportMaterialDb() {
+  const list = customMaterials();
+  download('materials.json', new Blob([toDbJson(list)], { type: 'application/json' }));
+  store.log(`Saved ${list.length} loaded material${list.length > 1 ? 's' : ''} as materials.json.`, 'ok');
+}
 
 const tabs = [
   {
@@ -336,13 +365,18 @@ const tabs = [
     ],
   },
   {
-    id: 'materials', label: 'Materials', groups: [
-      { label: 'Semiconductors', items: byCat('semiconductor') },
-      { label: 'Dielectrics', items: byCat('dielectric') },
-      { label: 'Conductors', items: byCat('conductor') },
-      { label: 'Other', items: [...byCat('gas'), 'library'] },
-      { label: 'Display', items: [['colorBy']] },
-    ],
+    id: 'materials', label: 'Materials',
+    // a getter, so materials loaded from databases appear as soon as the ribbon redraws
+    get groups() {
+      return [
+        { label: 'Library', items: ['loadDb', ['library', 'exportDb']] },
+        { label: 'Semiconductors', items: byCat('semiconductor') },
+        { label: 'Dielectrics', items: byCat('dielectric') },
+        { label: 'Conductors', items: byCat('conductor') },
+        { label: 'Other', items: byCat('gas') },
+        { label: 'Display', items: [['colorBy']] },
+      ].filter((g) => g.items.length);
+    },
   },
   {
     id: 'mesh', label: 'Mesh', groups: [
@@ -375,6 +409,7 @@ const actions = {
   buildMesh, clearMesh, contextMenu, toggleFocus, openFile,
   showBottom: (t) => showBottom(t),
   python: () => pythonPanel,
+  loadMaterialDb, exportMaterialDb,
   focusPart: (id) => viewport.focusPart(id),
 };
 
@@ -398,6 +433,8 @@ $('#builder-tools').append(
   h('button', { class: 'tbtn', type: 'button', title: 'Show all objects', html: ICONS.eye, onclick: () => store.showAll() }));
 
 // Follow the workflow: show the matching ribbon tab when a tree branch is selected.
+store.on('materials', () => ribbon.render());
+
 store.on('tree', () => {
   const n = store.treeNode;
   if (n === 'mesh' || n.startsWith('mesh-')) ribbon.show('mesh');
@@ -410,6 +447,7 @@ store.on('tree', () => {
 for (const b of document.querySelectorAll('.ptab')) b.addEventListener('click', () => showBottom(b.dataset.tab));
 pythonPanel = new PythonPanel($('#python'), {
   store, py: pyClient, openFile,
+  materials: () => JSON.stringify(customMaterials().map(({ custom, ...m }) => m)),
   log: (text, level) => store.log(text, level),
   openModel(json, mesh, filename) {
     if (!store.openModel(JSON.parse(json), `Run ${filename}`)) {

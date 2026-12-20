@@ -50,7 +50,7 @@ self.onmessage = async (e) => {
     const ns = pyodide.pyimport('nanostudio');
     if (type === 'run') {
       lastMesh = null;
-      ns._reset_app_state(e.data.current ?? null);
+      ns._reset_app_state(e.data.current ?? null, e.data.materials ?? '[]');
       const globals = pyodide.globals.get('dict')();
       globals.set('__name__', '__main__');
       const t0 = performance.now();

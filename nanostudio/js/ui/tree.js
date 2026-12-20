@@ -11,7 +11,7 @@ export class Tree {
     this.collapsed = new Set();
     this.renaming = null;
     const rr = () => this.render();
-    for (const evt of ['model', 'tree', 'selection', 'mesh']) store.on(evt, rr);
+    for (const evt of ['model', 'tree', 'selection', 'mesh', 'materials']) store.on(evt, rr);
     store.on('view', (p) => { if ('isolate' in p) rr(); });
     this.render();
   }

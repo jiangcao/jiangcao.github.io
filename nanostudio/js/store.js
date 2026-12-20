@@ -1,7 +1,8 @@
 // Application state: the device model, selection, view options, mesh and undo history.
 import { makeModel, templateOptions, TEMPLATES } from './templates.js';
 import { PART_TYPES, modelBox, halfExtents, validateParams, clampRadii, RADIUS_KEYS } from './geometry.js';
-import { MATERIAL_MAP, isSemiconductor } from './materials.js';
+import { MATERIAL_MAP, isSemiconductor, registerMaterials, removeMaterials, loadLibrary, onMaterialsChange } from './materials.js';
+import { parseMaterialDb } from './materialDb.js';
 import { round } from './util.js';
 import { attachResize, attachRounding, isConformal } from './attach.js';
 
@@ -9,6 +10,8 @@ const LS_KEY = 'nanostudio.model.v1';
 
 function normalizeModel(m) {
   if (!m || !Array.isArray(m.parts)) return null;
+  // Materials the model brought with it (loaded from a database where it was made).
+  if (Array.isArray(m.materials) && m.materials.length) registerMaterials(m.materials);
   const parts = [];
   for (const p of m.parts) {
     if (!p || !PART_TYPES[p.type] || typeof p.params !== 'object') return null;
@@ -52,6 +55,8 @@ function normalizeModel(m) {
 export class Store {
   constructor() {
     this.handlers = {};
+    loadLibrary(); // custom materials first: the saved model may use them
+    onMaterialsChange(() => { if (this.model) this.saveLocal(); this.emit('materials'); });
     this.model = this.loadLocal() || makeModel('finfet');
     this.selectedId = null;
     this.treeNode = 'geom';
@@ -105,7 +110,51 @@ export class Store {
   }
 
   saveLocal() {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(this.model)); } catch { /* storage unavailable */ }
+    try { localStorage.setItem(LS_KEY, JSON.stringify(this.exportModel())); } catch { /* storage unavailable */ }
+  }
+
+  /**
+   * The model as written to files: the model plus the definitions of any custom (database)
+   * materials it uses, so the file opens anywhere.
+   */
+  exportModel() {
+    const used = new Set(this.model.parts.map((p) => p.material));
+    const materials = [...used].map((id) => MATERIAL_MAP[id]).filter((m) => m?.custom)
+      .map(({ custom, ...m }) => m);
+    const { materials: _old, ...model } = this.model;
+    return materials.length ? { ...model, materials } : model;
+  }
+
+  // ------------------------------------------------------------ material databases
+  /** Load a JSON / CSV material database into the library. Returns the parse result. */
+  loadMaterialDb(text, filename) {
+    let parsed;
+    try {
+      parsed = parseMaterialDb(text, filename);
+    } catch (err) {
+      this.log(err.message, 'error');
+      return null;
+    }
+    const r = registerMaterials(parsed.materials);
+    const skipped = [...parsed.warnings, ...r.skipped.map((s) => `${s.id}: ${s.reason}`)];
+    const parts = [];
+    if (r.added.length) parts.push(`added ${r.added.length} (${r.added.join(', ')})`);
+    if (r.updated.length) parts.push(`updated ${r.updated.length} (${r.updated.join(', ')})`);
+    this.log(`Material database ${filename}: ${parts.join('; ') || 'nothing new'}.`, r.added.length || r.updated.length ? 'ok' : 'warn');
+    if (skipped.length) this.log(`Skipped in ${filename}: ${skipped.join('; ')}`, 'warn');
+    return { ...r, warnings: skipped };
+  }
+
+  /** Remove custom materials that no part uses. */
+  removeMaterials(ids) {
+    const used = new Set(this.parts.map((p) => p.material));
+    const blocked = ids.filter((id) => used.has(id));
+    if (blocked.length) {
+      this.log(`Cannot remove ${blocked.join(', ')}: used by the model. Assign another material first.`, 'warn');
+    }
+    const n = removeMaterials(ids.filter((id) => !used.has(id)));
+    if (n) this.log(`Removed ${n} material${n > 1 ? 's' : ''} from the library.`);
+    return n;
   }
 
   // ------------------------------------------------------------ history

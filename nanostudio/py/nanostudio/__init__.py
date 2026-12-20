@@ -14,7 +14,7 @@ The same scripts run in the NanoStudio app (Python panel) and locally::
 Save and load: ``m.save("device.nano.json")``, ``ns.load("device.nano.json")``,
 ``m.save_script("device.py")``.
 """
-from .materials import MATERIALS
+from .materials import MATERIALS, all_materials, define_material, load_materials
 from .model import (
     Mesh, Model, Part, SIZE_PRESETS, current, in_app, intrinsic, load, n_type, p_type, show,
     validate_params, _app_result, _reset_app_state,
@@ -23,6 +23,6 @@ from .templates import TEMPLATES
 
 __version__ = "0.1.0"
 __all__ = [
-    "MATERIALS", "Mesh", "Model", "Part", "SIZE_PRESETS", "TEMPLATES", "current", "in_app",
+    "MATERIALS", "all_materials", "define_material", "load_materials", "Mesh", "Model", "Part", "SIZE_PRESETS", "TEMPLATES", "current", "in_app",
     "intrinsic", "load", "n_type", "p_type", "show", "validate_params",
 ]

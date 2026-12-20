@@ -1,0 +1,9 @@
+# Sample NanoStudio material database (CSV). Lines starting with # are ignored.
+# Units may follow a column name in brackets or parentheses. Empty cells are fine.
+id,name,category,color,epsr,Eg (eV),chi (eV),Work function (eV),Resistivity (Ohm m),Thermal conductivity (W/(m K)),density [g/cm3],about
+La2O3,Lanthanum oxide,dielectric,#e8d3a9,27,6.0,2.0,,,1.5,6.51,High-κ oxide; lanthanum also shifts the threshold voltage of n-FET gate stacks.
+AlN,Aluminum nitride,dielectric,#cfe0e8,8.5,6.2,1.9,,,285,3.26,"Wide-gap insulator with high thermal conductivity, used for heat spreading."
+TaN,Tantalum nitride,metal,#8f8a7e,,,,4.5,2.0e-6,8.8,14.3,Barrier and gate metal.
+Ru,Ruthenium,conductor,#a9b1b8,,,,4.7,7.1e-8,117,12.4,Candidate interconnect metal for very narrow lines.
+Co,Cobalt,conductor,,,,,5.0,6.2e-8,100,8.9,Local interconnect and contact metal.
+Mo,Molybdenum,conductor,#9da3ab,,,,4.6,5.3e-8,138,10.3,Refractory gate and contact metal.
