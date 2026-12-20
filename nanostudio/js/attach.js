@@ -10,7 +10,7 @@
 //   - strictly between two faces: their common shift, or none when the faces move apart
 //     or together (the solid itself absorbs the change there).
 // Round solids on the same axis as an edited cylinder or tube follow radially instead.
-import { frameOf, validateParams } from './geometry.js';
+import { frameOf, validateParams, clampRadii } from './geometry.js';
 import { round } from './util.js';
 
 const TOL = 1e-6;
@@ -178,7 +178,7 @@ function adapt(q, shift, radial) {
     }
   }
   for (const k of Object.keys(p)) if (typeof p[k] === 'number') p[k] = round(p[k], 6);
-  return p;
+  return clampRadii(q.type, p); // a squeezed neighbour cannot keep a corner bigger than itself
 }
 
 /**
@@ -203,4 +203,88 @@ export function attachResize(parts, edited, newParams) {
     else changes.push({ id: q.id, params: Object.fromEntries(keys.map((k) => [k, p[k]])) });
   }
   return { changes, skipped };
+}
+
+// ---------------------------------------------------------------- rounded corners
+
+const near = (a, b) => Math.abs((a || 0) - (b || 0)) < TOL;
+
+/** A sleeve whose outer corner is its inner corner offset by the wall: an even, conformal shell. */
+export function isConformal(p) {
+  return p.rco > 0 && near(p.rco, (p.rci || 0) + Math.min(p.t, p.tt));
+}
+
+/** Rounded cross-section outlines of a solid: outer (block, sleeve) and inner opening (sleeve). */
+function outlines(type, p) {
+  if (type !== 'block' && type !== 'frame') return {};
+  const { ka, kb, kc } = layout(type, p);
+  const c = [p.cx, p.cy, p.cz];
+  const len = type === 'block' ? [p.sx, p.sy, p.sz][kc] : p.L;
+  const base = { ka, kc, ca: c[ka], cb: c[kb], lo: c[kc] - len / 2, hi: c[kc] + len / 2 };
+  if (type === 'block') {
+    const S = [p.sx, p.sy, p.sz];
+    return { outer: { ...base, w: S[ka], h: S[kb], r: p.rc || 0 } };
+  }
+  return {
+    inner: { ...base, w: p.wi, h: p.hi, r: p.rci || 0 },
+    outer: { ...base, w: p.wi + 2 * p.t, h: p.hi + 2 * p.tt, r: p.rco || 0 },
+  };
+}
+
+/** Same cross-section on the same axis, and touching along it. */
+const fits = (a, b) => a && b && a.ka === b.ka && a.kc === b.kc && near(a.ca, b.ca) && near(a.cb, b.cb)
+  && near(a.w, b.w) && near(a.h, b.h) && a.lo <= b.hi + TOL && b.lo <= a.hi + TOL;
+
+/**
+ * When the corner radius of a solid changes, the shells wrapped around it (and the solid inside
+ * a shell) follow, so a rounded nanosheet keeps a conformal oxide and gate. A sleeve whose outer
+ * corner was conformal stays conformal and passes the change on outwards.
+ * `parts` should already contain any size changes; `edited` holds the edited solid's old params.
+ * Returns [{id, params}] with the new radii.
+ */
+export function attachRounding(parts, edited, newParams) {
+  const cur = new Map(parts.map((q) => [q.id, q.params]));
+  cur.set(edited.id, newParams);
+  const done = new Set([edited.id]);
+  const queue = [[edited, edited.params]];
+  while (queue.length) {
+    const [x, old] = queue.shift();
+    const before = outlines(x.type, old);
+    const after = outlines(x.type, cur.get(x.id));
+    const outerMoved = before.outer && !near(before.outer.r, after.outer.r);
+    const innerMoved = before.inner && !near(before.inner.r, after.inner.r);
+    if (!outerMoved && !innerMoved) continue;
+    for (const q of parts) {
+      if (done.has(q.id)) continue;
+      const qp = cur.get(q.id);
+      const ql = outlines(q.type, qp);
+      let np = null;
+      if (outerMoved && q.type === 'frame' && fits(ql.inner, after.outer) && near(ql.inner.r, before.outer.r)) {
+        np = { ...qp, rci: after.outer.r }; // q wraps x
+        if (isConformal(qp)) np.rco = np.rci + Math.min(qp.t, qp.tt);
+      } else if (innerMoved && fits(ql.outer, after.inner) && near(ql.outer.r, before.inner.r)) {
+        if (q.type === 'block') np = { ...qp, rc: after.inner.r }; // q sits inside x
+        else {
+          np = { ...qp, rco: after.inner.r };
+          if (isConformal(qp)) np.rci = Math.max(0, np.rco - Math.min(qp.t, qp.tt));
+        }
+      }
+      if (!np) continue;
+      np = clampRadii(q.type, np);
+      if (validateParams(q.type, np)) continue;
+      cur.set(q.id, np);
+      done.add(q.id);
+      queue.push([q, qp]);
+    }
+  }
+  done.delete(edited.id);
+  const out = [];
+  for (const id of done) {
+    const q = parts.find((p) => p.id === id);
+    const np = cur.get(id);
+    const params = {};
+    for (const k of ['rc', 'rci', 'rco']) if (k in np && !near(np[k], q.params[k])) params[k] = round(np[k], 6);
+    if (Object.keys(params).length) out.push({ id, params });
+  }
+  return out;
 }

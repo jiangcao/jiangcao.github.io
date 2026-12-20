@@ -20,7 +20,8 @@ export class Overlays {
     this.scale = h('div', { class: 'ov scalebar' }, this.scaleLabel, this.scaleBar);
     this.hint = h('div', { class: 'ov glass hint', hidden: true });
     this.busy = h('div', { class: 'ov busy', hidden: true });
-    el.append(this.badge, this.legend, this.clip, this.scale, this.hint, this.tooltip, this.busy);
+    this.focus = h('div', { class: 'ov glass focus-bar', hidden: true });
+    el.append(this.focus, this.badge, this.legend, this.clip, this.scale, this.hint, this.tooltip, this.busy);
     for (const evt of ['model', 'view', 'mesh', 'selection']) store.on(evt, () => this.refresh());
     this.refresh();
   }
@@ -77,6 +78,7 @@ export class Overlays {
     }
 
     this.renderLegend(meshShown);
+    this.renderFocus();
     this.renderClip();
   }
 
@@ -112,6 +114,19 @@ export class Overlays {
       });
     }
     this.legend.replaceChildren(h('h4', null, title), ...body.filter(Boolean));
+  }
+
+  renderFocus() {
+    const s = this.store;
+    const p = s.view.isolate && s.part(s.view.isolate);
+    this.focus.hidden = !p;
+    if (!p) return;
+    this.focus.replaceChildren(
+      h('span', { class: 'focus-icon', html: ICONS.focus }),
+      h('span', null, 'Focus: ', h('b', null, p.name)),
+      h('label', { class: 'check', title: 'Show the other objects faintly for context' },
+        h('input', { type: 'checkbox', checked: s.view.ghost, onchange: (e) => s.setView({ ghost: e.target.checked }) }), 'Show others faintly'),
+      h('button', { class: 'btn small', type: 'button', title: 'Show the whole device again (Esc)', onclick: () => this.actions.toggleFocus() }, 'Exit Focus'));
   }
 
   renderClip() {

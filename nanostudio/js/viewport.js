@@ -353,22 +353,29 @@ export class Viewport {
       m.color.set(displayColor(o.part, v.colorBy, o.index));
       m.metalness = metal ? 0.55 : 0.05;
       m.roughness = metal ? 0.34 : 0.58;
-      m.emissive.copy(isSel ? SEL : isHover ? HOVER : BLACK);
-      m.emissiveIntensity = isSel ? 0.3 : isHover ? 0.16 : 0;
-      if (isSel) m.color.lerp(SEL, 0.28);
-      const glass = v.transparent && !isSel;
+      // Focus: only the focused object is shown (others hidden, or faint with "ghost").
+      const hidden = !!v.isolate && id !== v.isolate;
+      const ghost = hidden && v.ghost;
+      const tint = isSel && !v.isolate; // in Focus the object keeps its true colour
+      m.emissive.copy(tint ? SEL : isHover ? HOVER : BLACK);
+      m.emissiveIntensity = tint ? 0.3 : isHover ? 0.16 : 0;
+      if (tint) m.color.lerp(SEL, 0.28);
+      const glass = ghost || (v.transparent && !isSel);
       if (m.transparent !== glass) {
         m.transparent = glass;
         m.needsUpdate = true;
       }
-      m.opacity = glass ? 0.2 : 1;
+      m.opacity = ghost ? 0.07 : glass ? 0.2 : 1;
       m.depthWrite = !glass;
       m.visible = !v.wireframe;
+      o.mesh.visible = !hidden || ghost;
       o.mesh.renderOrder = glass ? 20000 : 10000;
 
-      o.edges.visible = v.edges || v.wireframe || isSel;
+      o.edges.visible = ghost || v.edges || v.wireframe || isSel;
       o.edges.material.color.copy(isSel ? EDGE_SEL : EDGE);
-      o.edges.material.opacity = isSel ? 1 : v.wireframe ? 0.85 : glass ? 0.35 : 0.55;
+      o.edges.material.opacity = ghost ? 0.18 : isSel ? 1 : v.wireframe ? 0.85 : glass ? 0.35 : 0.55;
+      for (const st of o.stencil) st.visible = this.capsOn && !glass;
+      o.cap.visible = this.capsOn && !glass && !hidden;
 
       o.cap.material.color.copy(m.color).multiplyScalar(0.92);
       o.cap.material.emissive.copy(m.emissive);
@@ -391,7 +398,8 @@ export class Viewport {
     this.clipPlane.constant = -sign * c.pos;
     const on = c.enabled && !this.showingMesh();
     const planes = on ? [this.clipPlane] : null;
-    const capsOn = on && !v.transparent && !v.wireframe;
+    const capsOn = on && !v.wireframe;
+    this.capsOn = capsOn;
     const size = boxDiagonal(modelBox(this.store.parts)) * 3 + 50;
     const facing = this.clipPlane.normal.clone().negate();
     for (const o of this.partObjs.values()) {
@@ -444,9 +452,10 @@ export class Viewport {
       const plane = c.enabled
         ? { n: this.clipPlane.normal.toArray(), c: this.clipPlane.constant }
         : null;
+      const iso = this.store.view.isolate;
       for (const d of M.domains) {
         const part = this.store.part(d.partId);
-        if (!part || part.visible === false) continue;
+        if (!part || part.visible === false || (iso && part.id !== iso)) continue;
         const { faces, faceTet } = surfaceOf(d, plane);
         const nf = faceTet.length;
         if (!nf) continue;
@@ -561,6 +570,11 @@ export class Viewport {
     if ('grid' in patch && this.grid) this.grid.visible = v.grid;
     if ('meshColor' in patch || 'colorBy' in patch) this.applyMeshColors();
     if ('moveTool' in patch) this.updateGizmo();
+    if ('isolate' in patch) {
+      this.meshDirty = true;
+      if (v.isolate) this.focusPart(v.isolate);
+      else this.zoomExtents();
+    }
     this.applyAppearance();
     this.applyMeshAppearance();
   }
@@ -574,7 +588,10 @@ export class Viewport {
       -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
     const meshShown = this.showingMesh();
-    const targets = meshShown ? this.meshObjs.map((o) => o.mesh) : [...this.partObjs.values()].map((o) => o.mesh);
+    const iso = this.store.view.isolate;
+    const targets = meshShown
+      ? this.meshObjs.map((o) => o.mesh)
+      : [...this.partObjs.values()].filter((o) => !iso || o.part.id === iso).map((o) => o.mesh);
     const clipOn = this.clipActive() && !meshShown;
     for (const hit of this.raycaster.intersectObjects(targets, false)) {
       if (clipOn && this.clipPlane.distanceToPoint(hit.point) < -1e-6) continue;
@@ -693,8 +710,14 @@ export class Viewport {
     this.dirty = true;
   }
 
-  zoomExtents() { this.fitBox(modelBox(this.store.parts), null); }
-  setViewDir(name) { this.fitBox(modelBox(this.store.parts), VIEW_DIRS[name] || VIEW_DIRS.iso); }
+  zoomExtents() {
+    const iso = this.store.view.isolate && this.store.part(this.store.view.isolate);
+    this.fitBox(iso ? partBox(iso) : modelBox(this.store.parts), null);
+  }
+  setViewDir(name) {
+    const iso = this.store.view.isolate && this.store.part(this.store.view.isolate);
+    this.fitBox(iso ? partBox(iso) : modelBox(this.store.parts), VIEW_DIRS[name] || VIEW_DIRS.iso);
+  }
 
   focusPart(id) {
     const p = this.store.part(id);

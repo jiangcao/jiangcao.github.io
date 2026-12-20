@@ -12,6 +12,7 @@ export class Tree {
     this.renaming = null;
     const rr = () => this.render();
     for (const evt of ['model', 'tree', 'selection', 'mesh']) store.on(evt, rr);
+    store.on('view', (p) => { if ('isolate' in p) rr(); });
     this.render();
   }
 
@@ -79,7 +80,8 @@ export class Tree {
       } else labelEl = h('span', { class: 'tlabel' }, n.label);
 
       const row = h('div', {
-        class: 'trow' + (selected ? ' sel' : '') + (part && !part.visible ? ' dim' : ''),
+        class: 'trow' + (selected ? ' sel' : '') + (part && !part.visible ? ' dim' : '')
+          + (part && s.view.isolate && s.view.isolate !== part.id ? ' muted' : ''),
         style: { paddingLeft: 6 + n.depth * 14 + 'px' },
         role: 'treeitem',
         onclick: () => s.setTreeNode(n.id),
@@ -104,6 +106,7 @@ export class Tree {
       h('span', { class: 'ticon', html: n.icon }),
       labelEl,
       n.badge ? h('span', { class: 'tbadge' }, n.badge) : null,
+      part && s.view.isolate === part.id ? h('span', { class: 'tbadge focus' }, 'focus') : null,
       n.tag ? h('span', { class: 'ttag' }, n.tag) : null,
       part ? h('button', {
         class: 'teye' + (part.visible ? '' : ' off'), type: 'button',

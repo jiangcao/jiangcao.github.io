@@ -1,9 +1,9 @@
 // Application state: the device model, selection, view options, mesh and undo history.
 import { makeModel, templateOptions, TEMPLATES } from './templates.js';
-import { PART_TYPES, modelBox, halfExtents, validateParams } from './geometry.js';
+import { PART_TYPES, modelBox, halfExtents, validateParams, clampRadii, RADIUS_KEYS } from './geometry.js';
 import { MATERIAL_MAP, isSemiconductor } from './materials.js';
 import { round } from './util.js';
-import { attachResize } from './attach.js';
+import { attachResize, attachRounding, isConformal } from './attach.js';
 
 const LS_KEY = 'nanostudio.model.v1';
 
@@ -67,6 +67,8 @@ export class Store {
       perspective: true,
       moveTool: false,
       attach: true, // resizing a solid keeps its neighbours attached
+      isolate: null, // id of the object shown alone (Focus), or null
+      ghost: false, // in Focus, show the other objects faintly
       clip: { enabled: false, axis: 'x', pos: 0, flip: false },
     };
   }
@@ -120,6 +122,7 @@ export class Store {
     if (this.selectedId && !this.part(this.selectedId)) this.selectedId = null;
     if (this.treeNode.startsWith('part:') && !this.part(this.treeNode.slice(5))) this.treeNode = 'geom';
     if (this.treeNode.startsWith('mat:')) this.setHighlightFor(this.treeNode.slice(4));
+    if (this.view.isolate && !this.part(this.view.isolate)) this.setView({ isolate: null });
     this.saveLocal();
     this.emit('model', { geometry });
     this.emit('selection');
@@ -164,8 +167,10 @@ export class Store {
   setTreeNode(node) {
     this.treeNode = node;
     this.highlight.clear();
-    if (node.startsWith('part:')) this.selectedId = node.slice(5);
-    else if (node.startsWith('mat:')) {
+    if (node.startsWith('part:')) {
+      this.selectedId = node.slice(5);
+      if (this.view.isolate && this.view.isolate !== this.selectedId) this.setView({ isolate: this.selectedId });
+    } else if (node.startsWith('mat:')) {
       this.selectedId = null;
       this.setHighlightFor(node.slice(4));
     }
@@ -210,30 +215,56 @@ export class Store {
   updatePart(id, patch, label) {
     const p = this.part(id);
     if (!p) return false;
+    let newParams = null;
     if (patch.params) {
-      const err = validateParams(p.type, { ...p.params, ...patch.params });
+      newParams = { ...p.params, ...patch.params };
+      // An even (conformal) sleeve stays even when its inner corner or wall thickness changes.
+      if (this.view.attach && p.type === 'frame' && isConformal(p.params) && !('rco' in patch.params)) {
+        newParams.rco = (newParams.rci || 0) + Math.min(newParams.t, newParams.tt);
+      }
+      // Corner radii that no longer fit are reduced instead of refusing the edit.
+      const fitted = clampRadii(p.type, newParams);
+      for (const k of RADIUS_KEYS) {
+        if (k in patch.params && Math.abs((fitted[k] || 0) - patch.params[k]) > 1e-9) {
+          this.log(`${p.name}: ${PART_TYPES[p.type].fields.find((f) => f.key === k).label.toLowerCase()} limited to ${+fitted[k].toFixed(3)} nm, the largest that fits.`, 'warn');
+        }
+      }
+      newParams = fitted;
+      const err = validateParams(p.type, newParams);
       if (err) {
         this.log(`${p.name}: ${err}`, 'error');
         this.emit('model', { geometry: false });
         return false;
       }
     }
-    // Keep neighbours attached: a size change carries the touching solids with it.
+    // Keep neighbours attached: a size change carries the touching solids with it,
+    // and a new corner radius is passed on to the shells wrapped around the solid.
     let follow = { changes: [], skipped: [] };
-    const sizeKeys = PART_TYPES[p.type].fields.map((f) => f.key);
-    if (patch.params && this.view.attach && Object.keys(patch.params).some((k) => sizeKeys.includes(k))) {
-      follow = attachResize(this.parts, p, { ...p.params, ...patch.params });
+    if (newParams && this.view.attach) {
+      const sizeKeys = PART_TYPES[p.type].fields.map((f) => f.key).filter((k) => !RADIUS_KEYS.includes(k));
+      if (sizeKeys.some((k) => newParams[k] !== p.params[k])) follow = attachResize(this.parts, p, newParams);
+      if (RADIUS_KEYS.some((k) => Math.abs((newParams[k] || 0) - (p.params[k] || 0)) > 1e-9)) {
+        const resized = this.parts.map((q) => {
+          const c = follow.changes.find((x) => x.id === q.id);
+          return c ? { ...q, params: { ...q.params, ...c.params } } : q;
+        });
+        for (const r of attachRounding(resized, p, newParams)) {
+          const c = follow.changes.find((x) => x.id === r.id);
+          if (c) Object.assign(c.params, r.params);
+          else follow.changes.push(r);
+        }
+      }
     }
     this.commit(label || `Edit ${p.name}`, (m) => {
       const q = m.parts.find((x) => x.id === id);
       const { params, ...rest } = patch;
       Object.assign(q, rest);
-      if (params) Object.assign(q.params, params);
+      if (newParams) Object.assign(q.params, newParams);
       for (const c of follow.changes) Object.assign(m.parts.find((x) => x.id === c.id).params, c.params);
     }, { geometry: !!patch.params });
     if (follow.changes.length) {
       const n = follow.changes.length;
-      this.log(`Resized “${p.name}”: ${n} neighbouring object${n > 1 ? 's' : ''} moved or stretched to stay attached.`, 'info', 'attach:' + id);
+      this.log(`Edited “${p.name}”: ${n} neighbouring object${n > 1 ? 's' : ''} adjusted to stay attached.`, 'info', 'attach:' + id);
     }
     if (follow.skipped.length) {
       this.log(`Could not keep ${follow.skipped.map((s) => `“${s}”`).join(', ')} attached (it would vanish); left unchanged.`, 'warn');

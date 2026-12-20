@@ -8,17 +8,26 @@
 //      agree on the diagonal of the face they share and the mesh is conforming.
 import { crossSection, modelBox, boxDiagonal } from './geometry.js';
 
+// f: maximum element size as a fraction of the device diagonal.
+// cf: curvature factor, the largest angle (radians) one element edge may turn along a curved
+//     boundary. It keeps small radii round even when the element size is large.
 export const SIZE_PRESETS = [
-  { key: 'xxfine', label: 'Extremely fine', f: 0.014 },
-  { key: 'xfine', label: 'Extra fine', f: 0.02 },
-  { key: 'finer', label: 'Finer', f: 0.028 },
-  { key: 'fine', label: 'Fine', f: 0.038 },
-  { key: 'normal', label: 'Normal', f: 0.05 },
-  { key: 'coarse', label: 'Coarse', f: 0.07 },
-  { key: 'coarser', label: 'Coarser', f: 0.1 },
-  { key: 'xcoarse', label: 'Extra coarse', f: 0.15 },
-  { key: 'xxcoarse', label: 'Extremely coarse', f: 0.22 },
+  { key: 'xxfine', label: 'Extremely fine', f: 0.014, cf: 0.2 },
+  { key: 'xfine', label: 'Extra fine', f: 0.02, cf: 0.25 },
+  { key: 'finer', label: 'Finer', f: 0.028, cf: 0.3 },
+  { key: 'fine', label: 'Fine', f: 0.038, cf: 0.35 },
+  { key: 'normal', label: 'Normal', f: 0.05, cf: 0.4 },
+  { key: 'coarse', label: 'Coarse', f: 0.07, cf: 0.55 },
+  { key: 'coarser', label: 'Coarser', f: 0.1, cf: 0.6 },
+  { key: 'xcoarse', label: 'Extra coarse', f: 0.15, cf: 0.8 },
+  { key: 'xxcoarse', label: 'Extremely coarse', f: 0.22, cf: 1.0 },
 ];
+
+/** Curvature factor for the model's mesh settings (custom sizes use Normal's). */
+export function curvatureFactor(model) {
+  if (model.mesh.custom) return 0.4;
+  return (SIZE_PRESETS.find((p) => p.key === model.mesh.preset) || SIZE_PRESETS[4]).cf;
+}
 
 export const MAX_TETS = 1_500_000;
 
@@ -116,7 +125,8 @@ function meshDomain(part, cs, h) {
 export function meshModel(model) {
   const t0 = performance.now();
   const h = elementSize(model);
-  const plans = model.parts.map((part) => ({ part, cs: crossSection(part, h) }));
+  const cf = curvatureFactor(model);
+  const plans = model.parts.map((part) => ({ part, cs: crossSection(part, h, cf) }));
   const estimate = plans.reduce((s, { cs }) => s + (cs.tris.length / 3) * sweepLayers(cs.L, h) * 3, 0);
   if (estimate > MAX_TETS) {
     throw new Error(
@@ -145,6 +155,7 @@ export function meshModel(model) {
   }
   return {
     h,
+    cf,
     domains,
     stats: {
       domains: domains.length, tets, vertices, prisms: tets / 3,

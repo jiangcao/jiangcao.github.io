@@ -88,11 +88,30 @@ function toggleClip() {
   else store.setView({ clip: { ...c, enabled: true } });
 }
 
+function toggleFocus(id = store.selectedId) {
+  if (store.view.isolate) {
+    store.setView({ isolate: null });
+    store.log('Focus off: the whole device is shown again.');
+    return;
+  }
+  const p = store.part(id);
+  if (!p) {
+    store.log('Select an object first, then press Focus to work on it alone.', 'warn');
+    return;
+  }
+  if (store.selectedId !== id) store.setTreeNode('part:' + id);
+  store.setView({ isolate: id });
+  store.log(`Focus on “${p.name}”: the other objects are hidden while you work on it. Keep Attached still adjusts them. Press Esc or Exit Focus to see the whole device.`);
+}
+
 function contextMenu(at, id) {
   const p = store.part(id);
   if (!p) return;
   showMenu(at, [
     { header: p.name },
+    store.view.isolate === id
+      ? { label: 'Exit Focus', icon: ICONS.focus, hint: 'Esc', run: () => toggleFocus() }
+      : { label: 'Focus on this object', icon: ICONS.focus, hint: 'I', run: () => { if (store.view.isolate) store.setView({ isolate: null }); toggleFocus(id); } },
     { label: 'Zoom to', icon: ICONS.target, run: () => viewport.focusPart(id) },
     { label: 'Rename', icon: ICONS.model, run: () => tree.startRename('part:' + id) },
     { label: 'Duplicate', icon: ICONS.duplicate, hint: 'Ctrl D', run: () => store.duplicatePart(id) },
@@ -133,14 +152,18 @@ const defs = {
   tplSheet: {
     label: 'Nanosheet GAA', icon: 'tplSheet', title: TEMPLATES.sheet.description,
     menu: () => {
-      const o = TEMPLATES.sheet.options[0];
-      const now = store.model.template === 'sheet' ? store.model.templateOptions.sheets : null;
-      const items = [{ header: o.label }];
-      for (let n = o.min; n <= o.max; n++) {
-        items.push({
-          label: `${n} sheet${n > 1 ? 's' : ''}`, icon: ICONS.tplSheet, hint: n === now ? '✓' : n === o.default ? 'default' : '',
-          run: () => store.loadTemplate('sheet', { sheets: n }),
-        });
+      const cur = store.model.template === 'sheet' ? store.model.templateOptions : {};
+      const items = [];
+      for (const o of TEMPLATES.sheet.options) {
+        items.push({ header: o.label });
+        for (let n = o.min; n <= o.max; n++) {
+          items.push({
+            label: o.key === 'sheets' ? `${n} sheet${n > 1 ? 's' : ''}` : n === 0 ? 'Sharp corners' : `${n} nm`,
+            icon: ICONS.tplSheet,
+            hint: n === cur[o.key] ? '✓' : n === o.default ? 'default' : '',
+            run: () => store.loadTemplate('sheet', { ...cur, [o.key]: n }),
+          });
+        }
       }
       return items;
     },
@@ -158,6 +181,10 @@ const defs = {
       if (on && !store.selectedId) store.log('Move tool is on: click a solid, then drag the arrows.', 'info');
     },
     active: () => store.view.moveTool,
+  },
+  focus: {
+    label: 'Focus', icon: 'focus', title: 'Show only the selected object, to work on it alone (I)',
+    run: () => toggleFocus(), active: () => !!store.view.isolate, enabled: () => !!store.view.isolate || hasSel(),
   },
   attach: {
     label: 'Keep Attached', icon: 'attach',
@@ -235,7 +262,7 @@ const tabs = [
     id: 'home', label: 'Home', groups: [
       { label: 'Model', items: ['new', ['open', 'save']] },
       { label: 'Geometry', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame'] },
-      { label: 'Edit', items: [['duplicate', 'delete', 'move'], ['undo', 'redo', 'attach']] },
+      { label: 'Edit', items: [['duplicate', 'delete', 'move'], ['focus', 'attach'], ['undo', 'redo']] },
       { label: 'Materials', items: ['materialsMenu'] },
       { label: 'Mesh', items: ['buildMesh', ['meshSize', 'clearMesh']] },
       { label: 'View', items: ['zoomExtents', ['transparency', 'clip'], ['colorBy']] },
@@ -245,7 +272,7 @@ const tabs = [
     id: 'geometry', label: 'Geometry', groups: [
       { label: 'Device Templates', items: ['tplPlanar', 'tplFinfet', 'tplGaa', 'tplSheet'] },
       { label: 'Primitives', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame'] },
-      { label: 'Operations', items: ['move', 'attach', 'duplicate', 'delete'] },
+      { label: 'Operations', items: ['focus', 'move', 'attach', 'duplicate', 'delete'] },
       { label: 'Plot', items: ['showGeometry'] },
     ],
   },
@@ -278,7 +305,7 @@ const tabs = [
 // ---------------------------------------------------------------- UI assembly
 
 const actions = {
-  buildMesh, clearMesh, contextMenu,
+  buildMesh, clearMesh, contextMenu, toggleFocus,
   focusPart: (id) => viewport.focusPart(id),
 };
 
@@ -292,7 +319,7 @@ new Settings($('#settings'), $('#settings-sub'), store, actions);
 
 renderToolbar($('#qat'), ['save', 'undo', 'redo'], defs, store, 'qbtn');
 renderToolbar($('#gfx-toolbar'),
-  ['zoomExtents', 'viewIso', 'viewFront', 'viewTop', 'viewSide', '|', 'perspective', 'edges', 'wireframe', 'transparency', 'grid', '|', 'clip', 'move', '|', 'colorBy', '|', 'screenshot'],
+  ['zoomExtents', 'viewIso', 'viewFront', 'viewTop', 'viewSide', '|', 'perspective', 'edges', 'wireframe', 'transparency', 'grid', '|', 'clip', 'move', 'focus', '|', 'colorBy', '|', 'screenshot'],
   defs, store);
 
 // Model Builder tools
@@ -394,7 +421,8 @@ document.addEventListener('keydown', (e) => {
   else if (mod && k === 'd') { if (store.selectedId) store.duplicatePart(store.selectedId); }
   else if (mod) handled = false;
   else if (k === 'delete' || k === 'backspace') { if (store.selectedId) store.deletePart(store.selectedId); }
-  else if (k === 'escape') { closeMenu(); store.select(null); }
+  else if (k === 'escape') { closeMenu(); if (store.view.isolate) toggleFocus(); else store.select(null); }
+  else if (k === 'i') toggleFocus();
   else if (k === 'f') viewport.zoomExtents();
   else if (k === 't') defs.transparency.run();
   else if (k === 'w') defs.wireframe.run();

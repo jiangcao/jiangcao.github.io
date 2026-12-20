@@ -4,19 +4,24 @@
 const N = (conc) => ({ type: 'n', conc });
 const P = (conc) => ({ type: 'p', conc });
 
-const block = (name, [cx, cy, cz], [sx, sy, sz], material, doping = null) =>
-  ({ name, type: 'block', params: { cx, cy, cz, sx, sy, sz }, material, doping, visible: true });
+const block = (name, [cx, cy, cz], [sx, sy, sz], material, doping = null, rc = 0) =>
+  ({ name, type: 'block', params: { cx, cy, cz, sx, sy, sz, rc, axis: 'x' }, material, doping, visible: true });
 const cylinder = (name, [cx, cy, cz], r, L, material, doping = null) =>
   ({ name, type: 'cylinder', params: { cx, cy, cz, r, L, axis: 'x' }, material, doping, visible: true });
 const tube = (name, [cx, cy, cz], ri, ro, L, material) =>
   ({ name, type: 'tube', params: { cx, cy, cz, ri, ro, L, axis: 'x' }, material, doping: null, visible: true });
 const wrap = (name, [cx, cy, cz], wi, hi, t, L, material) =>
   ({ name, type: 'wrap', params: { cx, cy, cz, wi, hi, t, tt: t, L, axis: 'x' }, material, doping: null, visible: true });
-const frame = (name, [cx, cy, cz], wi, hi, t, tt, L, material) =>
-  ({ name, type: 'frame', params: { cx, cy, cz, wi, hi, t, tt, L, axis: 'x' }, material, doping: null, visible: true });
+const frame = (name, [cx, cy, cz], wi, hi, t, tt, L, material, rci = 0, rco = 0) =>
+  ({ name, type: 'frame', params: { cx, cy, cz, wi, hi, t, tt, L, rci, rco, axis: 'x' }, material, doping: null, visible: true });
 
-/** Stacked nanosheets: each sheet has its own oxide and gate sleeve; stacked gate sleeves form one gate. */
-function nanosheetStack(sheets = 3) {
+/**
+ * Stacked nanosheets: each sheet has its own oxide and gate sleeve; stacked gate sleeves form one gate.
+ * rc rounds the sheet corners; the oxide follows them conformally (its outer corner is always rounded
+ * by its thickness, as a deposited film is) and the gate fills up to a square outline so the stacked
+ * gate pieces meet without gaps.
+ */
+function nanosheetStack(sheets = 3, rc = 0) {
   const W = 24, ts = 6, tox = 1.5, Lg = 20, Lsp = 6; // sheet width and thickness, oxide, gate and spacer length
   const gSide = 5, gWall = 3.5;                      // gate metal beside a sheet / above and below it
   const pitch = ts + 2 * tox + 2 * gWall;            // 16 nm from sheet to sheet
@@ -24,6 +29,7 @@ function nanosheetStack(sheets = 3) {
   const width = W + 2 * tox + 2 * gSide;
   const xsp = Lg / 2 + Lsp / 2;
   const xsd = Lg / 2 + Lsp;
+  const r = Math.min(rc, ts / 2);
   const parts = [
     block('Buried oxide', [0, 0, -7.5], [80, 55, 15], 'SiO2'),
     block('Source', [-(xsd + 40) / 2, 0, height / 2], [40 - xsd, width, height], 'Si', N(1e20)),
@@ -32,11 +38,11 @@ function nanosheetStack(sheets = 3) {
   for (let k = 1; k <= sheets; k++) {
     const z = pitch * (k - 0.5);
     parts.push(
-      block(`Nanosheet ${k}`, [0, 0, z], [2 * xsd, W, ts], 'Si', P(1e15)),
-      frame(`Gate oxide ${k}`, [0, 0, z], W, ts, tox, tox, Lg, 'HfO2'),
-      frame(`Gate ${k}`, [0, 0, z], W + 2 * tox, ts + 2 * tox, gSide, gWall, Lg, 'TiN'),
-      frame(`Spacer ${k} (source)`, [-xsp, 0, z], W, ts, tox + gSide, tox + gWall, Lsp, 'Si3N4'),
-      frame(`Spacer ${k} (drain)`, [xsp, 0, z], W, ts, tox + gSide, tox + gWall, Lsp, 'Si3N4'));
+      block(`Nanosheet ${k}`, [0, 0, z], [2 * xsd, W, ts], 'Si', P(1e15), r),
+      frame(`Gate oxide ${k}`, [0, 0, z], W, ts, tox, tox, Lg, 'HfO2', r, r + tox),
+      frame(`Gate ${k}`, [0, 0, z], W + 2 * tox, ts + 2 * tox, gSide, gWall, Lg, 'TiN', r + tox, 0),
+      frame(`Spacer ${k} (source)`, [-xsp, 0, z], W, ts, tox + gSide, tox + gWall, Lsp, 'Si3N4', r, 0),
+      frame(`Spacer ${k} (drain)`, [xsp, 0, z], W, ts, tox + gSide, tox + gWall, Lsp, 'Si3N4', r, 0));
   }
   parts.push(
     block('Source contact', [-29, 0, height + 5], [14, 27, 10], 'W'),
@@ -99,9 +105,12 @@ export const TEMPLATES = {
   sheet: {
     label: 'Nanosheet FET',
     file: 'NanosheetFET',
-    description: 'Stacked silicon nanosheets, each 24 nm wide and 6 nm thick and fully surrounded by gate oxide and gate. Wide sheets carry more current than nanowires; more sheets add drive current in the same footprint.',
-    options: [{ key: 'sheets', label: 'Number of sheets', min: 1, max: 6, default: 3 }],
-    build: (o) => nanosheetStack(o.sheets),
+    description: 'Stacked silicon nanosheets, each 24 nm wide and 6 nm thick with rounded corners, fully surrounded by gate oxide and gate. Wide sheets carry more current than nanowires; more sheets add drive current in the same footprint.',
+    options: [
+      { key: 'sheets', label: 'Number of sheets', min: 1, max: 6, default: 3 },
+      { key: 'rc', label: 'Sheet corner radius (nm)', min: 0, max: 3, default: 2 },
+    ],
+    build: (o) => nanosheetStack(o.sheets, o.rc),
   },
 };
 

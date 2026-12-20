@@ -4,7 +4,7 @@ import { ICONS, matIcon } from './icons.js';
 import { MATERIALS, MATERIAL_MAP, PROPS, CATEGORY_LABEL, isSemiconductor } from '../materials.js';
 import { PART_TYPES, partBox, partVolume, modelBox, boxDiagonal, crossSection } from '../geometry.js';
 import { TEMPLATES } from '../templates.js';
-import { SIZE_PRESETS, elementSize, sweepLayers } from '../mesher.js';
+import { SIZE_PRESETS, elementSize, sweepLayers, curvatureFactor } from '../mesher.js';
 import { displayColor, dopingColor, qualityColor } from '../colors.js';
 
 const DOPING_LABEL = { n: 'n-type (donors)', p: 'p-type (acceptors)', i: 'Intrinsic' };
@@ -19,7 +19,7 @@ export class Settings {
     this.pending = false;
     const rr = () => this.schedule();
     for (const evt of ['model', 'tree', 'selection', 'mesh']) store.on(evt, rr);
-    store.on('view', (p) => { if ('meshColor' in p || 'colorBy' in p || 'attach' in p) rr(); });
+    store.on('view', (p) => { if ('meshColor' in p || 'colorBy' in p || 'attach' in p || 'isolate' in p) rr(); });
     store.on('livemove', (m) => this.liveMove(m));
     this.render();
   }
@@ -202,8 +202,8 @@ export class Settings {
     nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') nameInput.blur(); });
 
     const shape = def.fields.map((f) => this.field(f.label, this.num(p.params[f.key], setParam(f.key), f.key), 'nm'));
-    if (def.hasAxis) {
-      shape.push(this.field('Axis', this.seg([['x', 'x'], ['y', 'y'], ['z', 'z']], p.params.axis,
+    if (def.hasAxis && (!def.axisWhen || def.axisWhen(p.params))) {
+      shape.push(this.field(def.axisLabel || 'Axis', this.seg([['x', 'x'], ['y', 'y'], ['z', 'z']], p.params.axis,
         (axis) => s.updatePart(p.id, { params: { axis } }, `Rotate ${p.name}`))));
     }
 
@@ -270,6 +270,9 @@ export class Settings {
           ['Extent x', `${rng(0)} nm`], ['Extent y', `${rng(1)} nm`], ['Extent z', `${rng(2)} nm`],
         ].map(([k, v]) => h('tr', null, h('td', null, k), h('td', { class: 'v' }, v))))),
       h('div', { class: 'btn-row pad' },
+        s.view.isolate === p.id
+          ? this.btn('Exit Focus', () => this.actions.toggleFocus(), { icon: 'focus', cls: 'on' })
+          : this.btn('Focus', () => this.actions.toggleFocus(p.id), { icon: 'focus', title: 'Show only this object so you can work on it alone' }),
         this.btn('Zoom to', () => this.actions.focusPart(p.id), { icon: 'target' }),
         this.btn('Duplicate', () => s.duplicatePart(p.id), { icon: 'duplicate' }),
         this.btn(p.visible ? 'Hide' : 'Show', () => s.setVisible(p.id, !p.visible), { icon: p.visible ? 'eyeOff' : 'eye' }),
@@ -496,11 +499,12 @@ export class Settings {
     return [
       this.head(ICONS.size, 'Size', 'Mesh 1'),
       this.sec('Element Size', ...this.sizeFields()),
-      this.sec('Predefined Sizes', this.table(['Preset', 'Max. size'], SIZE_PRESETS.map((p) =>
+      this.sec('Predefined Sizes', this.table(['Preset', 'Max. size', 'Arc segments / 90°'], SIZE_PRESETS.map((p) =>
         h('tr', { class: 'clickable' + (!s.model.mesh.custom && p.key === s.model.mesh.preset ? ' current' : ''),
           onclick: () => s.setMeshSettings({ preset: p.key, custom: false }) },
-        h('td', null, p.label), h('td', { class: 'v' }, `${fmtNum(+(diag * p.f).toPrecision(3))} nm`)))),
-        h('p', { class: 'note' }, `Presets scale with the device diagonal (${fmtNum(round(diag, 1))} nm).`)),
+        h('td', null, p.label), h('td', { class: 'v' }, `${fmtNum(+(diag * p.f).toPrecision(3))} nm`),
+        h('td', { class: 'v' }, `≥ ${Math.ceil(Math.PI / 2 / p.cf - 1e-9)}`)))),
+        h('p', { class: 'note' }, `Presets scale with the device diagonal (${fmtNum(round(diag, 1))} nm). Curved surfaces always get at least the listed number of element edges per quarter turn, however small their radius, so rounded corners stay round.`)),
       h('div', { class: 'btn-row pad' },
         this.btn('Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' })),
     ];
@@ -517,7 +521,7 @@ export class Settings {
           h('li', null, 'The triangles are swept along the solid’s axis in layers, giving triangular prisms.'),
           h('li', null, 'Each prism is split into three tetrahedra. The split follows the vertex numbering, so neighbouring elements always share complete faces (a conforming mesh).'))),
       this.sec('Sweep Plan', this.table(['#', 'Domain', 'Triangles', 'Layers'], s.parts.map((p, i) => {
-        const cs = crossSection(p, hNow);
+        const cs = crossSection(p, hNow, curvatureFactor(s.model));
         return h('tr', null, h('td', { class: 'n' }, i + 1), h('td', null, p.name),
           h('td', { class: 'v' }, fmtInt(cs.tris.length / 3)), h('td', { class: 'v' }, sweepLayers(cs.L, hNow)));
       }), 'domtable'),
