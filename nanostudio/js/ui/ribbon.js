@@ -35,7 +35,7 @@ export class Ribbon {
     this.active = tabs[0].id;
     this.bound = [];
     this.render();
-    for (const evt of ['model', 'selection', 'view', 'mesh', 'tree']) store.on(evt, () => sync(this.bound));
+    for (const evt of ['model', 'selection', 'view', 'mesh', 'tree', 'results', 'study']) store.on(evt, () => sync(this.bound));
   }
 
   show(tabId) {

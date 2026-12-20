@@ -2,6 +2,7 @@
 import { h } from '../util.js';
 import { ICONS, matIcon } from './icons.js';
 import { MATERIAL_MAP } from '../materials.js';
+import { PHYSICS_TYPES } from '../physics.js';
 
 export class Tree {
   constructor(el, store, actions) {
@@ -37,8 +38,15 @@ export class Tree {
     add('mesh-size', 'Size', ICONS.size, 3);
     add('mesh-swept', 'Swept Tetrahedral 1', ICONS.tetra, 3);
     const solver = this.actions.solver?.();
-    add('study', 'Study 1', ICONS.study, 1, { kids: true, badge: solver?.busy ? 'running' : null });
-    add('study-sp', 'Schrödinger–Poisson', ICONS.compute, 2, { tag: 'sp' });
+    const running = solver?.busy ? this.actions.runningPhysics?.() : null;
+    const physics = s.physics;
+    add('physics', 'Physics', ICONS.physics, 1, { kids: physics.length > 0, badge: physics.length ? null : 'none', menu: true });
+    for (const ph of physics) {
+      const def = PHYSICS_TYPES[ph.type];
+      add('phys:' + ph.id, ph.name, ICONS[def.icon], 2, { kids: true, tag: def.tag, physics: ph, badge: running === ph.id ? 'running' : null, menu: true });
+      const edited = Object.values(ph.kp || {}).reduce((n, per) => n + Object.keys(per).length, 0);
+      add(`phys:${ph.id}:kp`, 'k·p Hamiltonian', ICONS.matrix, 3, { badge: edited ? 'edited' : null });
+    }
     add('results', 'Results', ICONS.results, 1, { badge: s.results ? null : 'none' });
     add('script', 'Python Workflow', ICONS.python, 1, { tag: 'py' });
     return out;
@@ -92,10 +100,11 @@ export class Tree {
         onclick: () => s.setTreeNode(n.id),
         ondblclick: () => { if (part) this.startRename(n.id); },
         oncontextmenu: (e) => {
-          if (!part) return;
+          if (!part && !n.menu) return;
           e.preventDefault();
           s.setTreeNode(n.id);
-          this.actions.contextMenu({ x: e.clientX, y: e.clientY }, part.id);
+          if (part) this.actions.contextMenu({ x: e.clientX, y: e.clientY }, part.id);
+          else this.actions.physicsMenu({ x: e.clientX, y: e.clientY }, n.physics?.id || null);
         },
       },
       h('span', {

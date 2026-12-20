@@ -260,7 +260,9 @@ export function drawMesh(canvas, o) {
 
 /**
  * series: [{name, color, x: [], y: [], dash}] ; opts: {xlabel, ylabel, hline: {y, label}, ylog,
- * legend: [{name, color}]}. Returns a hover function (clientX, clientY) -> tooltip info.
+ * legend: [{name, color}], view: {x: [lo, hi], y: [lo, hi]} (a zoomed window; default: all data)}.
+ * Returns a hover function (clientX, clientY) -> tooltip info, with .frame describing the plot
+ * area: {left, top, width, height, x: [lo, hi], y: [lo, hi], auto: {x, y}} (linear axes).
  */
 export function drawLines(canvas, series, o = {}) {
   const { ctx, w, h: H } = setupCanvas(canvas);
@@ -295,6 +297,11 @@ export function drawLines(canvas, series, o = {}) {
   const ym = (yhi - ylo) * 0.06;
   ylo -= ym; yhi += ym;
   if (o.yzero && !o.ylog) { ylo = Math.min(ylo, 0); }
+  const auto = { x: [xlo, xhi], y: [ylo, yhi] };
+  if (o.view && !o.ylog) {
+    [xlo, xhi] = o.view.x;
+    [ylo, yhi] = o.view.y;
+  }
   const pw = w - pad.l - pad.r;
   const ph = H - pad.t - pad.b;
   const X = (v) => pad.l + ((v - xlo) / (xhi - xlo)) * pw;
@@ -386,7 +393,7 @@ export function drawLines(canvas, series, o = {}) {
     }
   });
 
-  return (cx, cy) => {
+  const hover = (cx, cy) => {
     const r = canvas.getBoundingClientRect();
     const px = cx - r.left;
     const py = cy - r.top;
@@ -396,13 +403,17 @@ export function drawLines(canvas, series, o = {}) {
       s.x.forEach((x, i) => {
         const v = s.y[i];
         if (!Number.isFinite(v)) return;
-        const d = Math.hypot(X(x) - px, Y(v) - py);
+        const qx = X(x), qy = Y(v);
+        if (qx < pad.l - 1 || qx > pad.l + pw + 1 || qy < pad.t - 1 || qy > pad.t + ph + 1) return;   // outside a zoomed view
+        const d = Math.hypot(qx - px, qy - py);
         if (!best || d < best.d) best = { d, x, y: v, s };
       });
     }
     if (!best || best.d > 40) return null;
     return { ...best, px: X(best.x), py: Y(best.y) };
   };
+  hover.frame = { left: pad.l, top: pad.t, width: pw, height: ph, x: [xlo, xhi], y: [ylo, yhi], auto };
+  return hover;
 }
 
 export function tooltip(host) {

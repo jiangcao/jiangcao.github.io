@@ -6,7 +6,7 @@ import { MATERIAL_MAP, isSemiconductor, registerMaterials, removeMaterials, load
 import { parseMaterialDb } from './materialDb.js';
 import { round } from './util.js';
 import { attachResize, attachRounding, isConformal } from './attach.js';
-import { normalizeStudy } from './study.js';
+import { normalizePhysics, newPhysics, PHYSICS_TYPES } from './physics.js';
 
 const LS_KEY = 'nanostudio.model.v1';
 
@@ -51,7 +51,7 @@ function normalizeModel(m) {
       method: m.mesh?.method === 'structured' ? 'structured' : 'graded',
     },
     nextId: Math.max(maxId, parts.length, m.nextId | 0),
-    study: normalizeStudy(m.study),
+    physics: normalizePhysics(m),
   };
 }
 
@@ -179,6 +179,8 @@ export class Store {
     }
     if (this.selectedId && !this.part(this.selectedId)) this.selectedId = null;
     if (this.treeNode.startsWith('part:') && !this.part(this.treeNode.slice(5))) this.treeNode = 'geom';
+    const ph = /^phys:([\w-]+)/.exec(this.treeNode);
+    if (ph && !this.physicsById(ph[1])) this.treeNode = 'physics';
     if (this.treeNode.startsWith('mat:')) this.setHighlightFor(this.treeNode.slice(4));
     if (this.view.isolate && !this.part(this.view.isolate)) this.setView({ isolate: null });
     this.saveLocal();
@@ -224,6 +226,8 @@ export class Store {
   /** Select a node of the Model Builder tree. */
   setTreeNode(node) {
     this.treeNode = node;
+    const ph = /^phys:([\w-]+)/.exec(node);
+    if (ph) this.lastPhysicsId = ph[1];
     this.highlight.clear();
     if (node.startsWith('part:')) {
       this.selectedId = node.slice(5);
@@ -243,15 +247,66 @@ export class Store {
     this.emit('view', patch);
   }
 
-  // ------------------------------------------------------------ Schrödinger–Poisson study
-  /** Change study settings (saved with the model; not part of the undo history). */
-  get study() {
-    if (!this.model.study) this.model.study = normalizeStudy(null);
-    return this.model.study;
+  // ------------------------------------------------------------ physics
+  /** The model's physics interfaces (Schrödinger–Poisson, ...), in the order they were added. */
+  get physics() {
+    if (!Array.isArray(this.model.physics)) this.model.physics = [];
+    return this.model.physics;
   }
 
-  setStudy(patch) {
-    this.model.study = normalizeStudy({ ...this.study, ...patch });
+  physicsById(id) { return this.physics.find((p) => p.id === id) || null; }
+
+  /** The interface the Physics tab acts on: the one selected in the tree, else the last one used. */
+  get activePhysics() {
+    const m = /^phys:([\w-]+)/.exec(this.treeNode);
+    const id = m ? m[1] : this.lastPhysicsId;
+    return this.physicsById(id) || this.physics[0] || null;
+  }
+
+  addPhysics(type) {
+    const def = PHYSICS_TYPES[type];
+    if (!def) return null;
+    const ph = newPhysics(type, this.physics);
+    this.commit(`Add ${ph.name}`, (m) => { (m.physics ||= []).push(ph); }, { geometry: false });
+    this.log(`Added the physics interface “${ph.name}”. Set it up in Settings, then press Compute.`);
+    this.setTreeNode('phys:' + ph.id);
+    return ph;
+  }
+
+  removePhysics(id) {
+    const ph = this.physicsById(id);
+    if (!ph) return;
+    this.commit(`Delete ${ph.name}`, (m) => { m.physics = m.physics.filter((p) => p.id !== id); }, { geometry: false });
+    if (this.treeNode.startsWith(`phys:${id}`)) this.setTreeNode('physics');
+    this.log(`Deleted the physics interface “${ph.name}”. Undo (Ctrl/⌘ Z) brings it back.`);
+  }
+
+  renamePhysics(id, name) {
+    const ph = this.physicsById(id);
+    const clean = String(name).trim().slice(0, 80);
+    if (!ph || !clean || clean === ph.name) return;
+    this.commit(`Rename ${ph.name}`, () => { ph.name = clean; }, { geometry: false });
+  }
+
+  /** Change an interface's solver settings (saved with the model; not part of the undo history). */
+  setPhysicsSettings(id, patch) {
+    const ph = this.physicsById(id);
+    if (!ph) return;
+    ph.settings = PHYSICS_TYPES[ph.type].settings({ ...ph.settings, ...patch });
+    this.saveLocal();
+    this.emit('study');
+  }
+
+  /** Edited k·p tables of an interface for one material and model key, or null to restore the defaults. */
+  setKpTables(id, mat, key, tables) {
+    const ph = this.physicsById(id);
+    if (!ph) return;
+    ph.kp ||= {};
+    if (tables) (ph.kp[mat] ||= {})[key] = tables;
+    else if (ph.kp[mat]) {
+      delete ph.kp[mat][key];
+      if (!Object.keys(ph.kp[mat]).length) delete ph.kp[mat];
+    }
     this.saveLocal();
     this.emit('study');
   }

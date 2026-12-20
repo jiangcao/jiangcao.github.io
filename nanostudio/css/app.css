@@ -471,9 +471,9 @@ table.dbtable td:nth-child(2) { color: var(--muted); font-size: 11.5px; }
 .viz-tip[hidden] { display: none; }
 .callout.ok { background: #effaf3; border-color: #c4e8d1; color: #1d5c37; }
 .btn.link { border: none; background: none; color: var(--accent-2); padding: 0; height: auto; text-decoration: underline; font: inherit; }
-.autonum { display: flex; align-items: center; gap: 6px; }
+.autonum { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .autonum .inp { width: 80px; }
-.auto-hint { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.auto-hint { color: var(--muted); font-size: 11.5px; line-height: 1.25; min-width: 0; overflow-wrap: anywhere; }
 table.subbands td:nth-child(2) { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .autonum .seg { flex: none; }
 .autonum .seg button { padding: 0 8px; }
@@ -487,3 +487,41 @@ table.subbands td:nth-child(2) { max-width: 120px; overflow: hidden; text-overfl
 .res-body.preview, .res-body.preview.narrow { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .res-body.preview .res-side { display: none; }
 .res-body.preview .res-map { border: 0; }
+
+/* ---- physics interfaces */
+.phys-card { display: grid; grid-template-columns: 26px 1fr auto; gap: 9px; align-items: center; padding: 8px 0; border-bottom: 1px solid #f0f2f5; }
+.phys-icon { width: 24px; height: 24px; }
+.phys-text { display: flex; flex-direction: column; gap: 2px; line-height: 1.4; }
+.phys-text span { color: var(--muted); font-size: 11.5px; }
+
+/* ---- k·p Hamiltonian editor */
+.kp-model { font-weight: 600; }
+.kp-status { margin: 8px 0 0; padding: 7px 10px; border-radius: 7px; background: #f4f6f9; color: #3a4758; font-size: 11.8px; line-height: 1.5; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.kp-status.edited { background: #fff8eb; color: #7a4a06; }
+.kp-wrap { overflow-x: auto; }
+table.kp-grid { border-collapse: separate; border-spacing: 2px; font: 10.5px var(--mono); margin: 2px auto 0; }
+.kp-grid th { font-weight: 600; color: var(--muted); padding: 1px 3px; text-align: center; white-space: nowrap; }
+.kp-grid tbody th { text-align: right; }
+.kp-cell { min-width: 30px; height: 24px; padding: 0 3px; text-align: center; cursor: pointer; border-radius: 4px; background: #eef4fd; color: #1c3f73; white-space: nowrap; border: 1px solid transparent; }
+.kp-cell.diag { background: #dce9fa; }
+.kp-cell.zero { background: #f7f8fa; color: #c2cbd7; }
+.kp-cell:hover { border-color: #9dc8f7; }
+.kp-cell.sel { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-ring); }
+.kp-cell.edited { background: #fdefc4; color: #7a4a06; }
+.kp-expr { font: 12px var(--mono); background: #f4f6f9; border-radius: 6px; padding: 7px 9px; margin: 2px 0 8px; word-break: break-word; line-height: 1.55; }
+table.kp-terms td { padding: 2px 4px; }
+table.kp-terms .inp { width: 100%; min-width: 0; font-family: var(--mono); font-size: 11.5px; }
+.kp-terms td.kp-term { font-family: var(--mono); white-space: nowrap; color: #33404f; }
+.kp-terms td.kp-unit { color: var(--muted); white-space: nowrap; font-size: 11px; }
+.kp-terms tr.edited td { background: #fff8eb; }
+.kp-text { font: 11px/1.55 var(--mono); background: #f7f8fa; border: 1px solid #eef1f5; border-radius: 6px; padding: 7px 9px; margin: 2px 0 0; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+
+/* ---- zoomable subband plot */
+.res-title { display: flex; align-items: center; gap: 8px; }
+.zoom-tools { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 400; }
+.zbtn { height: 19px; min-width: 21px; padding: 0 6px; border: 1px solid var(--border); border-radius: 5px; background: #fff; color: #33404f; font-size: 11.5px; line-height: 17px; cursor: pointer; }
+.zbtn:hover:not(:disabled) { background: #f2f6fb; border-color: var(--border-strong); }
+.zbtn:disabled { opacity: .45; cursor: default; }
+.zoom-hint { color: var(--faint); font-size: 10.5px; margin-left: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.res-body.narrow .zoom-hint { display: none; }
+.zoom-band { position: absolute; border: 1px solid var(--accent); background: rgba(37, 99, 235, .08); pointer-events: none; }

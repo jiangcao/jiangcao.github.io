@@ -1,5 +1,5 @@
-// Schrödinger–Poisson study: settings stored with the model, and the client for the local
-// solver server (serve.py, Python package nanosolve).
+// Schrödinger–Poisson physics: its settings (stored with the model), the solve request, and the
+// client for the solver server (serve.py, Python package nanosolve).
 import { MATERIAL_MAP } from './materials.js';
 
 export const CARRIERS = [['electron', 'Electrons'], ['hole', 'Holes'], ['both', 'Both']];
@@ -65,15 +65,46 @@ export function semiconductorSize(study) {
   return kp ? 0.45 : 0.3;
 }
 
-/** The request body for POST /api/solve (mesh: the cut mesh from meshClient.cut). */
-export function solveRequest(model, study, mesh) {
-  const used = new Set(model.parts.map((p) => p.material));
+/** Material records the solver needs: {id: {id, category, props, extra}}. */
+export function materialRecords(ids) {
   const materials = {};
-  for (const id of used) {
+  for (const id of ids) {
     const m = MATERIAL_MAP[id];
     if (m) materials[id] = { id, category: m.category, props: m.props || {}, extra: m.extra || {} };
   }
-  const s = study;
+  return materials;
+}
+
+/** Carriers solved and their band models: [['electron', 'effective_mass'], ...]. */
+export function carrierModels(s) {
+  const out = [];
+  if (s.carriers !== 'hole') out.push(['electron', s.electronModel]);
+  if (s.carriers !== 'electron') out.push(['hole', s.holeModel]);
+  return out;
+}
+
+/** Key of an edited k·p table set: one 8-band Kane table serves electrons and holes. */
+export const kpKey = (carrier, model) => (model === 'kane8' ? 'kane8' : `${carrier}:${model}`);
+
+/** The edited k·p tables of a physics interface that this solve uses: {material: {carrier: [tables]}}. */
+export function editedTables(model, physics) {
+  const out = {};
+  const used = new Set(model.parts.map((p) => p.material));
+  for (const [mat, per] of Object.entries(physics.kp || {})) {
+    if (!used.has(mat)) continue;
+    for (const [carrier, bandModel] of carrierModels(physics.settings)) {
+      const t = per[kpKey(carrier, bandModel)];
+      if (t) (out[mat] ||= {})[carrier] = t;
+    }
+  }
+  return out;
+}
+
+/** The request body for POST /api/solve (mesh: the cut mesh from meshClient.cut). */
+export function solveRequest(model, physics, mesh) {
+  const materials = materialRecords(new Set(model.parts.map((p) => p.material)));
+  const s = physics.settings;
+  const kp = editedTables(model, physics);
   return {
     model,
     materials,
@@ -88,6 +119,7 @@ export function solveRequest(model, study, mesh) {
       temperature: s.temperature,
       states: s.states === 'auto' ? null : s.states,
       penetration: s.penetration,
+      ...(Object.keys(kp).length ? { kp_tables: kp } : {}),
     },
     mesh: mesh ? {
       x0: mesh.x0, pts: mesh.pts, tris: mesh.tris, part: mesh.part, parts: mesh.parts,
@@ -187,6 +219,37 @@ export class SolverClient {
 
   get busy() { return !!this.job; }
 
+  /** Does the connected solver offer a feature ('kp_tables', 'export_npz')? */
+  has(feature) { return !!this.status?.features?.includes(feature); }
+
+  async api(path, body) {
+    if (!this.base && !(await this.connect())) throw new Error(this.problem);
+    const r = await fetch(`${this.base}${path}`, {
+      method: 'POST', headers: this.headers({ 'Content-Type': 'application/json' }), body: JSON.stringify(body),
+    });
+    const reply = await r.json();
+    if (!r.ok) throw new Error(reply.error || `server error ${r.status}`);
+    return reply;
+  }
+
+  /** The k·p tables the solver builds from material parameters (POST /api/kp). */
+  kpTables(ids, models) {
+    return this.api('/api/kp', { ids, models, materials: materialRecords(ids) });
+  }
+
+  /** Download the Hamiltonian and overlap matrices of a finished job's bias point as a Blob (.npz). */
+  async exportNpz(job, point) {
+    if (!this.base && !(await this.connect())) throw new Error(this.problem);
+    const r = await fetch(`${this.base}/api/jobs/${encodeURIComponent(job)}/export?point=${point | 0}`,
+      { cache: 'no-store', headers: this.headers() });
+    if (!r.ok) {
+      let msg = `server error ${r.status}`;
+      try { msg = (await r.json()).error || msg; } catch { /* not JSON */ }
+      throw new Error(msg);
+    }
+    return r.blob();
+  }
+
   /** Submit a study; calls emit({type:'log'|'done'|'error'|'cancelled'}) as it runs. */
   async solve(body) {
     if (!this.base && !(await this.connect())) throw new Error(this.problem);
@@ -220,7 +283,7 @@ export class SolverClient {
     }
     if (v.state === 'done' || v.state === 'error' || v.state === 'cancelled') {
       this.job = null;
-      if (v.state === 'done') this.emit({ type: 'done', result: v.result, seconds: (performance.now() - job.started) / 1000 });
+      if (v.state === 'done') this.emit({ type: 'done', id: job.id, base: this.base, result: v.result, seconds: (performance.now() - job.started) / 1000 });
       else if (v.state === 'error') this.emit({ type: 'error', error: v.error });
       else this.emit({ type: 'cancelled' });
       return;

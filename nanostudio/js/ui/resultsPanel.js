@@ -19,7 +19,7 @@ const QUANTITIES = [
 const CARRIER_LABEL = { electron: 'Electrons', hole: 'Holes' };
 
 export class ResultsPanel {
-  constructor(host, { store, compute, stop }) {
+  constructor(host, { store, compute, stop, exportMatrices }) {
     this.store = store;
     this.host = host;
     this.quantity = 'Ec';
@@ -36,11 +36,13 @@ export class ResultsPanel {
     this.zoomSel = sel('z', () => { this.zoom = this.zoomSel.value; this.draw(); });
     this.zoomSel.append(h('option', { value: 'channel' }, 'Channel'), h('option', { value: 'all' }, 'Whole cut'));
     const tb = (label, cls, title, onclick) => h('button', { class: `pybtn ${cls}`, type: 'button', title, onclick }, label);
-    this.runBtn = tb('Compute', 'run', 'Solve the Schrödinger–Poisson study', compute);
-    this.stopBtn = tb('Stop', '', 'Stop the running study', stop);
+    this.runBtn = tb('Compute', 'run', 'Solve the selected physics interface', compute);
+    this.stopBtn = tb('Stop', '', 'Stop the running computation', stop);
     this.stopBtn.disabled = true;
+    this.npzBtn = tb('Export H, S', '', 'Save the sparse Hamiltonian and overlap matrices of this bias point (.npz)',
+      () => exportMatrices(this.point));
     this.maxBtn = tb('Expand', '', 'Use the whole column for the results (hide the Graphics window)', () => this.toggleMax());
-    const toolbar = h('div', { class: 'py-toolbar res-toolbar' }, this.runBtn, this.stopBtn, this.maxBtn, h('span', { class: 'tsep' }),
+    const toolbar = h('div', { class: 'py-toolbar res-toolbar' }, this.runBtn, this.stopBtn, this.maxBtn, this.npzBtn, h('span', { class: 'tsep' }),
       h('label', { class: 'res-lab' }, 'Plot'), this.qSel, h('label', { class: 'res-lab' }, 'V_g'), this.bSel,
       h('label', { class: 'res-lab' }, 'State'), this.sSel, h('label', { class: 'res-lab' }, 'View'), this.zoomSel,
       h('span', { class: 'tsep' }), this.summary);
@@ -50,7 +52,15 @@ export class ResultsPanel {
     this.cvCanvas = h('canvas', { class: 'res-canvas' });
     this.nCanvas = h('canvas', { class: 'res-canvas' });
     this.mapBox = h('div', { class: 'res-map' }, this.mapCanvas);
-    this.dispBox = h('div', { class: 'res-plot' }, h('div', { class: 'res-title' }, 'Subbands E(kₓ)'), this.dispCanvas);
+    this.dispView = null;    // zoomed window of the subband plot {x, y}, or null for all data
+    const zb = (label, title, onclick) => h('button', { class: 'zbtn', type: 'button', title, onclick }, label);
+    this.zoomReset = zb('Reset', 'Show all (double-click the plot)', () => this.setDispView(null));
+    this.band = h('div', { class: 'zoom-band', hidden: true });
+    this.dispBox = h('div', { class: 'res-plot' }, h('div', { class: 'res-title' }, 'Subbands E(kₓ)',
+      h('span', { class: 'zoom-tools' },
+        zb('+', 'Zoom in', () => this.zoomBy(1 / 1.5)), zb('−', 'Zoom out', () => this.zoomBy(1.5)), this.zoomReset,
+        h('span', { class: 'zoom-hint' }, 'scroll: zoom (Shift: energy only) · drag: box · Shift-drag: pan · double-click: all'))),
+    this.dispCanvas, this.band);
     this.cvBox = h('div', { class: 'res-plot' }, h('div', { class: 'res-title' }, 'Gate capacitance'), this.cvCanvas);
     this.nBox = h('div', { class: 'res-plot' }, h('div', { class: 'res-title' }, 'Carriers per length'), this.nCanvas);
     this.empty = h('div', { class: 'res-empty' });
@@ -65,12 +75,13 @@ export class ResultsPanel {
       cv.addEventListener('mousemove', (e) => this.hover(key, e, tip));
       cv.addEventListener('mouseleave', () => tip.hide());
     }
+    this.zoomEvents();
     new ResizeObserver(() => {
       // narrow panels: map on top, plots side by side underneath
       this.body.classList.toggle('narrow', this.body.clientWidth < 760);
       this.draw();
     }).observe(this.body);
-    store.on('results', () => { this.cache.clear(); this.geo = null; this.point = -1; this.refresh(); });
+    store.on('results', () => { this.cache.clear(); this.geo = null; this.point = -1; this.dispView = null; this.refresh(); });
     store.on('cutmesh', () => { if (!this.result) { this.geo = null; this.refresh(); } });
     this.refresh();
   }
@@ -89,6 +100,98 @@ export class ResultsPanel {
     this.stopBtn.disabled = !busy;
   }
 
+  // ------------------------------------------------------------ zooming the subband plot
+
+  setDispView(v) {
+    this.dispView = v;
+    this.zoomReset.disabled = !v;
+    this.draw();
+  }
+
+  /** Zoom the subband plot by factor f (< 1: in) about a data point (default: the centre). */
+  zoomBy(f, at = null, energyOnly = false) {
+    const fr = this.dispHover?.frame;
+    if (!fr) return;
+    const v = this.dispView || { x: fr.x, y: fr.y };
+    const cx = at ? at[0] : (v.x[0] + v.x[1]) / 2;
+    const cy = at ? at[1] : (v.y[0] + v.y[1]) / 2;
+    const sx = energyOnly ? 1 : f;
+    const nv = {
+      x: [cx + (v.x[0] - cx) * sx, cx + (v.x[1] - cx) * sx],
+      y: [cy + (v.y[0] - cy) * f, cy + (v.y[1] - cy) * f],
+    };
+    // zooming out past all data returns to the automatic view
+    const a = fr.auto;
+    if (nv.x[0] <= a.x[0] && nv.x[1] >= a.x[1] && nv.y[0] <= a.y[0] && nv.y[1] >= a.y[1]) this.setDispView(null);
+    else if (nv.x[1] - nv.x[0] > 1e-9 && nv.y[1] - nv.y[0] > 1e-7) this.setDispView(nv);
+  }
+
+  /** Canvas pixel -> data coordinates of the subband plot. */
+  dataAt(e) {
+    const fr = this.dispHover?.frame;
+    if (!fr) return null;
+    const r = this.dispCanvas.getBoundingClientRect();
+    const px = e.clientX - r.left;
+    const py = e.clientY - r.top;
+    return {
+      px, py, inside: px >= fr.left && px <= fr.left + fr.width && py >= fr.top && py <= fr.top + fr.height,
+      x: fr.x[0] + ((px - fr.left) / fr.width) * (fr.x[1] - fr.x[0]),
+      y: fr.y[1] - ((py - fr.top) / fr.height) * (fr.y[1] - fr.y[0]),
+    };
+  }
+
+  zoomEvents() {
+    const cv = this.dispCanvas;
+    cv.addEventListener('wheel', (e) => {
+      const d = this.dataAt(e);
+      if (!d?.inside) return;
+      e.preventDefault();
+      this.zoomBy(Math.exp(Math.max(-1, Math.min(1, e.deltaY * 0.002))), [d.x, d.y], e.shiftKey);
+    }, { passive: false });
+    cv.addEventListener('dblclick', () => this.setDispView(null));
+    cv.addEventListener('pointerdown', (e) => {
+      const d0 = this.dataAt(e);
+      if (!d0?.inside || e.button !== 0) return;
+      e.preventDefault();
+      cv.setPointerCapture(e.pointerId);
+      const fr = this.dispHover.frame;
+      const v0 = this.dispView || { x: fr.x, y: fr.y };
+      const pan = e.shiftKey;
+      let d1 = d0;
+      const move = (ev) => {
+        d1 = this.dataAt(ev);
+        this.dispTip.hide();
+        if (pan) {
+          const dx = d1.x - d0.x;
+          const dy = d1.y - d0.y;
+          this.dispView = { x: [v0.x[0] - dx, v0.x[1] - dx], y: [v0.y[0] - dy, v0.y[1] - dy] };
+          this.zoomReset.disabled = false;
+          this.draw();
+          return;
+        }
+        const off = this.dispCanvas.offsetTop;
+        Object.assign(this.band.style, {
+          left: `${this.dispCanvas.offsetLeft + Math.min(d0.px, d1.px)}px`, top: `${off + Math.min(d0.py, d1.py)}px`,
+          width: `${Math.abs(d1.px - d0.px)}px`, height: `${Math.abs(d1.py - d0.py)}px`,
+        });
+        this.band.hidden = false;
+      };
+      const up = () => {
+        cv.removeEventListener('pointermove', move);
+        cv.removeEventListener('pointerup', up);
+        cv.removeEventListener('pointercancel', up);
+        this.band.hidden = true;
+        if (pan || !d1) return;
+        if (Math.abs(d1.px - d0.px) > 6 && Math.abs(d1.py - d0.py) > 6) {
+          this.setDispView({ x: [Math.min(d0.x, d1.x), Math.max(d0.x, d1.x)], y: [Math.min(d0.y, d1.y), Math.max(d0.y, d1.y)] });
+        }
+      };
+      cv.addEventListener('pointermove', move);
+      cv.addEventListener('pointerup', up);
+      cv.addEventListener('pointercancel', up);
+    });
+  }
+
   get result() { return this.store.results?.result || null; }
 
   get pt() {
@@ -100,6 +203,7 @@ export class ResultsPanel {
   refresh() {
     const r = this.result;
     const preview = !r && this.store.cutMesh;
+    this.npzBtn.disabled = !this.store.results?.job;
     this.empty.hidden = !!(r || preview);
     this.body.hidden = !(r || preview);
     this.body.classList.toggle('preview', !!preview);
@@ -107,13 +211,14 @@ export class ResultsPanel {
     if (!r && !preview) {
       this.empty.replaceChildren(
         h('b', null, 'No results yet.'),
-        ' Set up the study under Study 1 → Schrödinger–Poisson in the Model Builder, then press Compute. '
-        + 'The solver runs on your computer: start it with ', h('code', null, 'uv run serve.py'), '.');
+        ' Add a physics interface (Physics tab → Add Physics), set it up in the Model Builder, then press Compute. '
+        + 'The solver runs on your computer (start it with ', h('code', null, 'uv run serve.py'), ') or on a group server.');
       this.summary.textContent = '';
       return;
     }
     if (preview) {
       this.quantity = this.quantity === 'mat' ? 'mat' : 'mesh';
+      this.fromPreview = true;
       this.qSel.replaceChildren(...QUANTITIES.slice(0, 2).map(([k, l]) => h('option', { value: k, selected: k === this.quantity }, l)));
       this.bSel.replaceChildren();
       this.sSel.replaceChildren();
@@ -121,6 +226,7 @@ export class ResultsPanel {
       this.draw();
       return;
     }
+    if (this.fromPreview) { this.quantity = 'Ec'; this.fromPreview = false; }   // the preview chose Mesh; show a solution
     const carriers = Object.keys(r.points[0].subbands);
     this.qSel.replaceChildren(...QUANTITIES
       .filter(([k]) => !k.endsWith('_density') || carriers.includes(k.split('_')[0]))
@@ -268,8 +374,10 @@ export class ResultsPanel {
     }
     this.dispHover = drawLines(this.dispCanvas, series, {
       xlabel: 'kₓ (nm⁻¹)', ylabel: 'E − E_F (eV)', hline: { y: 0, label: 'E_F' },
-      legend: legend.length > 1 ? legend.slice(0, 6) : [],
+      legend: legend.length > 1 ? legend.slice(0, 6) : [], view: this.dispView,
     });
+    this.zoomReset.disabled = !this.dispView;
+    this.npzBtn.disabled = !this.store.results?.job;
 
     // ---- sweep plots
     const sweep = r.points.length > 1;

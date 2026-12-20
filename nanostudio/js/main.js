@@ -18,6 +18,7 @@ import { Settings } from './ui/settings.js';
 import { Overlays } from './ui/overlays.js';
 import { showMenu, closeMenu } from './ui/menu.js';
 import { SolverClient, solveRequest, semiconductorSize } from './study.js';
+import { PHYSICS_TYPES } from './physics.js';
 import { defaultCut } from './cutmesh.js';
 import { ResultsPanel } from './ui/resultsPanel.js';
 
@@ -65,16 +66,27 @@ function showBottom(tab) {
   if (tab === 'results') resultsPanel?.draw();
 }
 
-// ---------------------------------------------------------------- Schrödinger–Poisson study
+// ---------------------------------------------------------------- physics: Schrödinger–Poisson
 
 const solver = new SolverClient();
 let resultsPanel = null;
+let running = null;     // id of the physics interface being computed
 
 let cutKey = null;
 
+/** The physics interface the Physics tab acts on, or null (with a hint) when there is none. */
+function activePhysics(quiet = false) {
+  const ph = store.activePhysics;
+  if (!ph && !quiet) {
+    store.log('This model has no physics yet. Add one from the Physics tab (Add Physics), or right-click Physics in the Model Builder.', 'warn');
+    store.setTreeNode('physics');
+  }
+  return ph;
+}
+
 /** The conforming triangle mesh of the cut, built with Mesh 1's settings (cached). */
-async function cutMesh(model) {
-  const st = store.study;
+async function cutMesh(model, ph) {
+  const st = ph.settings;
   const s = meshSettings(store.model);
   const x0 = st.cut === 'auto' ? defaultCut(model.parts) : st.cut;
   const semiParts = model.parts.filter((p) => MATERIAL_MAP[p.material]?.category === 'semiconductor').map((p) => p.id);
@@ -92,8 +104,10 @@ async function cutMesh(model) {
 }
 
 async function previewCut() {
+  const ph = activePhysics();
+  if (!ph) return;
   try {
-    await cutMesh(store.exportModel());
+    await cutMesh(store.exportModel(), ph);
     showBottom('results');
   } catch (err) {
     store.log(`Could not mesh the cross-section: ${err.message}`, 'error');
@@ -102,6 +116,8 @@ async function previewCut() {
 
 async function compute() {
   if (solver.busy) return;
+  const ph = activePhysics();
+  if (!ph) return;
   const model = store.exportModel();
   if (!model.parts.some((p) => MATERIAL_MAP[p.material]?.category === 'semiconductor')) {
     store.log('The model has no semiconductor, so there is nothing for the Schrödinger–Poisson solver to do.', 'error');
@@ -110,36 +126,96 @@ async function compute() {
   showBottom('results');
   let mesh;
   try {
-    mesh = await cutMesh(model);
+    mesh = await cutMesh(model, ph);
   } catch (err) {
     store.log(`Could not mesh the cross-section: ${err.message}`, 'error');
     return;
   }
-  store.log('Schrödinger–Poisson: sending the model and its cross-section mesh to the solver…');
+  const req = solveRequest(model, ph, mesh);
+  const edited = Object.keys(req.settings.kp_tables || {});
+  store.log(`${ph.name}: sending the model and its cross-section mesh to the solver`
+    + (edited.length ? ` (edited k·p Hamiltonian for ${edited.join(', ')})` : '') + '…');
   resultsPanel?.setBusy(true);
+  running = ph.id;
   const off = solver.on((e) => {
     if (e.type === 'log') for (const line of e.lines) store.log(`  ${line.trim()}`);
     else if (e.type === 'done') {
       off();
+      running = null;
       resultsPanel?.setBusy(false);
-      store.setResults({ result: e.result, model });
+      store.setResults({ result: e.result, model, job: e.id, base: e.base, physicsId: ph.id, name: ph.name });
       const last = e.result.points[e.result.points.length - 1];
-      store.log(`Schrödinger–Poisson finished in ${e.seconds.toFixed(1)} s`
+      store.log(`${ph.name} finished in ${e.seconds.toFixed(1)} s`
         + (last.converged ? '.' : ' but did NOT converge; see Messages.'), last.converged ? 'ok' : 'warn');
     } else if (e.type === 'error' || e.type === 'cancelled') {
       off();
+      running = null;
       resultsPanel?.setBusy(false);
-      store.log(e.type === 'cancelled' ? 'Schrödinger–Poisson study stopped.' : `Schrödinger–Poisson failed: ${e.error}`,
+      store.log(e.type === 'cancelled' ? `${ph.name} stopped.` : `${ph.name} failed: ${e.error}`,
         e.type === 'cancelled' ? 'warn' : 'error');
     }
   });
   try {
-    await solver.solve(solveRequest(model, store.study, mesh));
+    await solver.solve(req);
   } catch (err) {
     off();
+    running = null;
     resultsPanel?.setBusy(false);
     store.log(err.message, 'error');
   }
+}
+
+/** Download the Hamiltonian and overlap matrices of the shown results (bias point `point`, -1: last). */
+async function exportMatrices(point = resultsPanel?.point ?? -1) {
+  const r = store.results;
+  if (!r?.job) {
+    store.log('Compute first: the matrices are exported from a finished solve.', 'warn');
+    return;
+  }
+  if (r.base !== solver.base) {
+    store.log('These results came from another solver connection; compute them again to export the matrices.', 'warn');
+    return;
+  }
+  if (!solver.has('export_npz')) {
+    store.log('This solver cannot export matrices yet: update it (./remote.sh deploy, then ./remote.sh stop and start).', 'warn');
+    return;
+  }
+  const pts = r.result.points;
+  const k = point < 0 ? pts.length - 1 : point;
+  const Vg = pts[k].gate_voltage;
+  store.log(`Exporting the Hamiltonian and overlap matrices at V_g = ${Vg} V…`, 'info', 'npz');
+  try {
+    const blob = await solver.exportNpz(r.job, k);
+    const name = `${r.model.name || 'device'}_${(r.name || 'physics').replace(/[^\p{L}\p{N}]+/gu, '_')}_Vg${Vg}.npz`;
+    download(name, blob);
+    store.log(`Saved ${name} (${(blob.size / 1e6).toFixed(1)} MB): H(kₓ) = H0 + kₓ H1 + kₓ² H2 and the overlap S for every carrier and valley, `
+      + 'as CSR arrays; its README entry shows how to load them with NumPy / SciPy.', 'ok', 'npz');
+  } catch (err) {
+    store.log(`Could not export the matrices: ${err.message}`, 'error', 'npz');
+  }
+}
+
+function addPhysicsItems() {
+  return Object.entries(PHYSICS_TYPES).map(([type, def]) => ({
+    label: def.label, icon: ICONS[def.icon], hint: def.tag, run: () => store.addPhysics(type),
+  }));
+}
+
+/** Right-click menu of the Physics branch (id: null) or of one interface. */
+function physicsMenu(at, id) {
+  const ph = id ? store.physicsById(id) : null;
+  if (!ph) {
+    showMenu(at, [{ header: 'Add Physics' }, ...addPhysicsItems()]);
+    return;
+  }
+  showMenu(at, [
+    { header: ph.name },
+    { label: 'Compute', icon: ICONS.compute, disabled: solver.busy, run: () => { store.setTreeNode('phys:' + ph.id); compute(); } },
+    { label: 'Mesh Cut', icon: ICONS.mesh, run: () => { store.setTreeNode('phys:' + ph.id); previewCut(); } },
+    { label: 'k·p Hamiltonian', icon: ICONS.matrix, run: () => store.setTreeNode(`phys:${ph.id}:kp`) },
+    '-',
+    { label: 'Delete', icon: ICONS.trash, run: () => store.removePhysics(ph.id) },
+  ]);
 }
 
 let meshing = false;
@@ -331,12 +407,33 @@ const defs = {
     },
     active: () => store.view.attach,
   },
-  // study
-  compute: { label: 'Compute', icon: 'compute', title: 'Solve the Schrödinger–Poisson study on the local solver', run: compute },
-  stopSolve: { label: 'Stop', icon: 'stop', title: 'Stop the running study', run: () => solver.cancel(), enabled: () => solver.busy },
-  previewCut: { label: 'Mesh Cut', icon: 'mesh', title: 'Build and show the triangle mesh of the cross-section the solver uses', run: previewCut },
-  studySettings: { label: 'Study Settings', icon: 'study', title: 'Bias, band models and grid', run: () => store.setTreeNode('study-sp') },
+  // physics
+  addPhysics: {
+    label: 'Add Physics', icon: 'addPhysics', title: 'Add a physics interface to the model',
+    menu: () => [{ header: 'Add Physics' }, ...addPhysicsItems()],
+  },
+  compute: {
+    label: 'Compute', icon: 'compute', title: 'Solve the selected physics interface on the solver',
+    run: compute, enabled: () => !solver.busy && store.physics.length > 0,
+  },
+  stopSolve: { label: 'Stop', icon: 'stop', title: 'Stop the running computation', run: () => solver.cancel(), enabled: () => solver.busy },
+  previewCut: {
+    label: 'Mesh Cut', icon: 'mesh', title: 'Build and show the triangle mesh of the cross-section the solver uses',
+    run: previewCut, enabled: () => store.physics.length > 0,
+  },
+  physicsSettings: {
+    label: 'Solver Settings', icon: 'physics', title: 'Bias, band models and mesh of the selected physics interface',
+    run: () => { const ph = activePhysics(); if (ph) store.setTreeNode('phys:' + ph.id); }, enabled: () => store.physics.length > 0,
+  },
+  kpEditor: {
+    label: 'k·p Hamiltonian', icon: 'matrix', title: 'Show and edit the k·p Hamiltonian (coefficients of kx, ky, kz)',
+    run: () => { const ph = activePhysics(); if (ph) store.setTreeNode(`phys:${ph.id}:kp`); }, enabled: () => store.physics.length > 0,
+  },
   showResults: { label: 'Results', icon: 'results', title: 'Show the results', run: () => { store.setTreeNode('results'); showBottom('results'); } },
+  exportNpz: {
+    label: 'Export H, S', icon: 'npz', title: 'Save the sparse Hamiltonian and overlap matrices of the shown results (.npz)',
+    run: () => exportMatrices(), enabled: () => !!store.results?.job,
+  },
   solverStatus: { label: 'Solver', icon: 'server', title: 'Check the connection to the local solver (uv run serve.py)', run: () => solver.connect(), active: () => !!solver.status },
   pyRun: { label: 'Run', icon: 'run', title: 'Run the workflow script (Ctrl/⌘ Enter in the editor)', run: () => { showBottom('python'); pythonPanel.run(); } },
   pyStop: { label: 'Stop', icon: 'stop', title: 'Stop the running script', run: () => pythonPanel.stop() },
@@ -491,10 +588,11 @@ const tabs = [
     ],
   },
   {
-    id: 'study', label: 'Study', groups: [
+    id: 'physics', label: 'Physics', groups: [
+      { label: 'Physics', items: ['addPhysics'] },
       { label: 'Compute', items: ['compute', 'stopSolve'] },
-      { label: 'Setup', items: ['studySettings', 'previewCut', 'solverStatus'] },
-      { label: 'Results', items: ['showResults'] },
+      { label: 'Setup', items: ['physicsSettings', 'kpEditor', 'previewCut', 'solverStatus'] },
+      { label: 'Results', items: ['showResults', 'exportNpz'] },
     ],
   },
   {
@@ -517,6 +615,10 @@ const actions = {
   solver: () => solver,
   compute,
   previewCut,
+  exportMatrices,
+  physicsMenu,
+  runningPhysics: () => running,
+  addPhysics: (type) => store.addPhysics(type),
   showResults: () => { store.setTreeNode('results'); showBottom('results'); },
   loadMaterialDb, exportMaterialDb,
   focusPart: (id) => viewport.focusPart(id),
@@ -548,7 +650,7 @@ store.on('tree', () => {
   const n = store.treeNode;
   if (n === 'mesh' || n.startsWith('mesh-')) ribbon.show('mesh');
   else if (n === 'script') ribbon.show('python');
-  else if (n === 'study' || n === 'study-sp' || n === 'results') ribbon.show('study');
+  else if (n === 'physics' || n.startsWith('phys:') || n === 'results') ribbon.show('physics');
   else if (n === 'materials' || n.startsWith('mat:')) ribbon.show('materials');
 });
 
@@ -571,7 +673,7 @@ pythonPanel = new PythonPanel($('#python'), {
   },
 });
 
-resultsPanel = new ResultsPanel($('#results'), { store, compute, stop: () => solver.cancel() });
+resultsPanel = new ResultsPanel($('#results'), { store, compute, stop: () => solver.cancel(), exportMatrices });
 // a changed model makes the cross-section mesh preview stale
 store.on('model', () => { if (store.cutMesh) store.setCutMesh(null); });
 solver.on((e) => {
@@ -581,7 +683,7 @@ solver.on((e) => {
   }
 });
 solver.connect().then((st) => {
-  if (st) store.log(`Connected to the Schrödinger–Poisson solver on ${st.host || 'this computer'} (nanosolve ${st.version}, JAX ${st.jax}).`, 'ok');
+  if (st) store.log(`Connected to the solver on ${st.host || 'this computer'} (nanosolve ${st.version}, JAX ${st.jax}).`, 'ok');
 });
 
 const msgEl = $('#messages');

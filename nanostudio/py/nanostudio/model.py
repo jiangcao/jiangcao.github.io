@@ -551,6 +551,10 @@ class Model:
         m._data["template"] = data.get("template")
         m._data["templateOptions"] = dict(data.get("templateOptions") or {})
         m._data["mesh"].update({k: v for k, v in (data.get("mesh") or {}).items() if k in m._data["mesh"]})
+        # physics interfaces (and the study settings of files saved before Physics existed) ride along unchanged
+        for key in ("physics", "study"):
+            if isinstance(data.get(key), (list, dict)):
+                m._data[key] = json.loads(json.dumps(data[key]))
         for p in data["parts"]:
             type_ = p.get("type")
             if type_ not in PART_TYPES:
