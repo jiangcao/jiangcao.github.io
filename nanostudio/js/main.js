@@ -109,6 +109,7 @@ function contextMenu(at, id) {
   ]);
 }
 
+const TEMPLATE_ICON = { planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa', sheet: 'tplSheet' };
 const hasSel = () => !!store.selectedId;
 const toggle = (key) => () => store.setView({ [key]: !store.view[key] });
 
@@ -117,7 +118,7 @@ const defs = {
   new: {
     label: 'New', icon: 'newDoc', title: 'Start a new model from a template',
     menu: () => [{ header: 'New model from template' }, ...Object.entries(TEMPLATES).map(([key, t]) => ({
-      label: t.label, icon: ICONS[{ planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa' }[key]], run: () => store.loadTemplate(key),
+      label: t.label, icon: ICONS[TEMPLATE_ICON[key]], run: () => store.loadTemplate(key),
     }))],
   },
   open: { label: 'Open', icon: 'open', title: 'Open a model file', run: openFile },
@@ -129,6 +130,21 @@ const defs = {
   tplPlanar: { label: 'Planar MOSFET', icon: 'tplPlanar', title: TEMPLATES.planar.description, run: () => store.loadTemplate('planar') },
   tplFinfet: { label: 'FinFET', icon: 'tplFinfet', title: TEMPLATES.finfet.description, run: () => store.loadTemplate('finfet') },
   tplGaa: { label: 'Nanowire GAA', icon: 'tplGaa', title: TEMPLATES.gaa.description, run: () => store.loadTemplate('gaa') },
+  tplSheet: {
+    label: 'Nanosheet GAA', icon: 'tplSheet', title: TEMPLATES.sheet.description,
+    menu: () => {
+      const o = TEMPLATES.sheet.options[0];
+      const now = store.model.template === 'sheet' ? store.model.templateOptions.sheets : null;
+      const items = [{ header: o.label }];
+      for (let n = o.min; n <= o.max; n++) {
+        items.push({
+          label: `${n} sheet${n > 1 ? 's' : ''}`, icon: ICONS.tplSheet, hint: n === now ? '✓' : n === o.default ? 'default' : '',
+          run: () => store.loadTemplate('sheet', { sheets: n }),
+        });
+      }
+      return items;
+    },
+  },
   ...Object.fromEntries(Object.entries(PART_TYPES).map(([type, def]) => [
     'add:' + type, { label: def.label, icon: type, title: `Add a ${def.label.toLowerCase()} — ${def.hint}`, run: () => store.addPart(type) },
   ])),
@@ -142,6 +158,18 @@ const defs = {
       if (on && !store.selectedId) store.log('Move tool is on: click a solid, then drag the arrows.', 'info');
     },
     active: () => store.view.moveTool,
+  },
+  attach: {
+    label: 'Keep Attached', icon: 'attach',
+    title: 'When a solid is resized, move and stretch its neighbours so no gaps open',
+    run: () => {
+      const on = !store.view.attach;
+      store.setView({ attach: on });
+      store.log(on
+        ? 'Keep Attached is on: resizing a solid moves and stretches its neighbours with it.'
+        : 'Keep Attached is off: resizing changes only the selected solid.');
+    },
+    active: () => store.view.attach,
   },
   showGeometry: { label: 'Geometry', icon: 'geometry', title: 'Plot the geometry', run: () => store.setTreeNode('geom'), active: () => store.view.mode === 'geometry' },
 
@@ -206,8 +234,8 @@ const tabs = [
   {
     id: 'home', label: 'Home', groups: [
       { label: 'Model', items: ['new', ['open', 'save']] },
-      { label: 'Geometry', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap'] },
-      { label: 'Edit', items: [['duplicate', 'delete', 'move'], ['undo', 'redo']] },
+      { label: 'Geometry', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame'] },
+      { label: 'Edit', items: [['duplicate', 'delete', 'move'], ['undo', 'redo', 'attach']] },
       { label: 'Materials', items: ['materialsMenu'] },
       { label: 'Mesh', items: ['buildMesh', ['meshSize', 'clearMesh']] },
       { label: 'View', items: ['zoomExtents', ['transparency', 'clip'], ['colorBy']] },
@@ -215,9 +243,9 @@ const tabs = [
   },
   {
     id: 'geometry', label: 'Geometry', groups: [
-      { label: 'Device Templates', items: ['tplPlanar', 'tplFinfet', 'tplGaa'] },
-      { label: 'Primitives', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap'] },
-      { label: 'Operations', items: ['move', 'duplicate', 'delete'] },
+      { label: 'Device Templates', items: ['tplPlanar', 'tplFinfet', 'tplGaa', 'tplSheet'] },
+      { label: 'Primitives', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame'] },
+      { label: 'Operations', items: ['move', 'attach', 'duplicate', 'delete'] },
       { label: 'Plot', items: ['showGeometry'] },
     ],
   },
@@ -284,7 +312,11 @@ store.on('tree', () => {
 
 const msgEl = $('#messages');
 function addMessage(m) {
-  msgEl.append(h('div', { class: `msg ${m.level}` }, h('time', null, timeStamp(m.time)), h('span', null, m.text)));
+  const row = h('div', { class: `msg ${m.level}` }, h('time', null, timeStamp(m.time)), h('span', null, m.text));
+  const last = msgEl.lastElementChild;
+  if (m.key) row.dataset.key = m.key;
+  if (m.key && last && last.dataset.key === m.key) last.replaceWith(row);
+  else msgEl.append(row);
   msgEl.scrollTop = msgEl.scrollHeight;
 }
 store.on('log', addMessage);

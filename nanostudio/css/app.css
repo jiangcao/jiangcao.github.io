@@ -236,6 +236,8 @@ table.props { width: 100%; border-collapse: collapse; font-size: 12px; }
 .tplcard:hover { border-color: #9db8e8; box-shadow: 0 2px 8px rgba(37, 99, 235, .13); }
 .tplcard.current { border-color: #b9cdf0; background: #f7faff; }
 .tpl-icon { width: 34px; height: 34px; flex: none; }
+.tplopt { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 2px 2px 4px; color: #3a4758; }
+.tplopt .seg button { padding: 0 9px; }
 .tpl-text { display: flex; flex-direction: column; gap: 2px; }
 .tpl-text span { color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 .guide { margin: 2px 0 0; padding-left: 18px; color: #3a4758; line-height: 1.75; }

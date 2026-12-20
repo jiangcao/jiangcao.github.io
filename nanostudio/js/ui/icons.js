@@ -18,6 +18,7 @@ export const ICONS = {
   cylinder: svg(`<g stroke="${INK}"><path d="M5 6.6v10.8c0 1.7 3.1 3 7 3s7-1.3 7-3V6.6" fill="#b3cdf2"/><ellipse cx="12" cy="6.6" rx="7" ry="3" fill="#eaf2fd"/></g>`),
   tube: svg(`<g stroke="${INK}"><path d="M5 6.6v10.8c0 1.7 3.1 3 7 3s7-1.3 7-3V6.6" fill="#b3cdf2"/><ellipse cx="12" cy="6.6" rx="7" ry="3" fill="#eaf2fd"/><ellipse cx="12" cy="6.6" rx="3.3" ry="1.35" fill="#6d93cc"/></g>`),
   wrap: svg(`<g stroke="#7a5a12"><path d="M3 10 8 5h13l-5 5Z" fill="#fdefc4"/><path d="M16 10l5-5v11l-5 5Z" fill="#dba52e"/><path d="M3 21V10h13v11h-3.5v-7h-6v7Z" fill="#f3c95f"/></g>`),
+  frame: svg(`<g stroke="#7a5a12"><path d="M3 9 8 4h13l-5 5Z" fill="#fdefc4"/><path d="M16 9l5-5v12l-5 5Z" fill="#dba52e"/><path fill-rule="evenodd" d="M3 9h13v12H3ZM6.500 12.500v5h6v-5Z" fill="#f3c95f"/></g>`),
 
   // ---- file
   newDoc: svg(`<g stroke="${INK}"><path d="M6 3h8l5 5v13H6Z" fill="#fff"/><path d="M14 3v5h5"/></g><path d="M12.5 12v6M9.5 15h6" stroke="#1f9d55" stroke-width="1.8"/>`),
@@ -30,6 +31,7 @@ export const ICONS = {
   duplicate: svg(`<g stroke="${INK}"><rect x="8.500" y="8.500" width="12" height="12" rx="2" fill="#dce9fa"/><path d="M15.500 8.500v-3a1.500 1.500 0 0 0-1.500-1.500H5.500A1.500 1.500 0 0 0 4 5.500V14a1.500 1.500 0 0 0 1.500 1.500h3"/></g>`),
   trash: svg(`<g stroke="#b42318"><path d="M6 7.500 7 19.300A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.700L18 7.500Z" fill="#fde4e1"/><path d="M4 7.500h16M10 11.500v5.500M14 11.500v5.500M9 7.500V5a1.500 1.500 0 0 1 1.500-1.500h3A1.500 1.500 0 0 1 15 5v2.500"/></g>`),
   move: svg(`<g stroke="${INK}"><path d="M12 3v18M3 12h18"/><path d="m9.200 5.800 2.800-2.800 2.800 2.800M9.200 18.200l2.800 2.800 2.800-2.800M5.800 9.200 3 12l2.800 2.800M18.200 9.200 21 12l-2.800 2.800"/></g>`),
+  attach: svg(`<g stroke="#b42318"><path d="M5.500 3.500v8.500a6.500 6.500 0 0 0 13 0V3.500h-4.500V12a2 2 0 0 1-4 0V3.500Z" fill="#f6c1bc"/><path d="M5.500 7.500H10M14 7.500h4.500"/></g><path d="M5.500 3.500H10v4H5.500ZM14 3.500h4.500v4H14Z" fill="#fff" stroke="#b42318"/>`),
   eye: svg(`<path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12Z"/><circle cx="12" cy="12" r="2.800"/>`),
   eyeOff: svg(`<path d="M4 4l16 16"/><path d="M9.900 6A8.500 8.500 0 0 1 12 5.500c6 0 9.500 6.500 9.500 6.500a15 15 0 0 1-2.700 3.500M6.300 7.800A15 15 0 0 0 2.500 12S6 18.500 12 18.500a8.300 8.300 0 0 0 3.600-.8"/>`),
 
@@ -37,6 +39,7 @@ export const ICONS = {
   tplPlanar: svg(`<g stroke="${INK}"><path d="M2.500 15h19v5.500h-19Z" fill="#b3cdf2"/><path d="M8 13.500h8V15H8Z" fill="#f0a93a" stroke="#8a5a0c"/><path d="M8 6.500h8v7H8Z" fill="#f3c95f" stroke="#7a5a12"/><path d="M5.500 10.500H8V15H5.500ZM16 10.500h2.500V15H16Z" fill="#7cc4b6" stroke="#23695c"/></g>`),
   tplFinfet: svg(`<g><path d="M2.500 17.500h19V21h-19Z" fill="#eadfbc" stroke="#857331"/><path d="M10 6h4v11.500h-4Z" fill="#b3cdf2" stroke="${INK}"/><path d="M5.500 17.500V3.500h13v14h-3V7H8.500v10.500Z" fill="#f3c95f" stroke="#7a5a12"/></g>`),
   tplGaa: svg(`<g><path d="M2 12h20" stroke="${INK}" stroke-width="4.500"/><path d="M2 12h20" stroke="#b3cdf2" stroke-width="2.500"/><ellipse cx="12" cy="12" rx="4.200" ry="8.500" fill="#f3c95f" stroke="#7a5a12"/><ellipse cx="12" cy="12" rx="1.600" ry="3.200" fill="#b3cdf2" stroke="${INK}"/></g>`),
+  tplSheet: svg(`<g><path d="M2.500 19h19v2.500h-19Z" fill="#eadfbc" stroke="#857331"/><path d="M6 3.500h12V19H6Z" fill="#f3c95f" stroke="#7a5a12"/><g fill="#b3cdf2" stroke="${INK}"><rect x="8.500" y="5.500" width="7" height="2.400" rx=".4"/><rect x="8.500" y="10" width="7" height="2.400" rx=".4"/><rect x="8.500" y="14.500" width="7" height="2.400" rx=".4"/></g></g>`),
 
   // ---- materials / mesh
   materials: svg(`<circle cx="9" cy="14.500" r="6" fill="#7f99c9" stroke="#3d4f6b"/><circle cx="16" cy="9" r="5" fill="#e9a23b" stroke="#8a5a0c"/><ellipse cx="14.300" cy="7.200" rx="1.800" ry="1.200" fill="#fff" opacity=".6" stroke="none"/>`),

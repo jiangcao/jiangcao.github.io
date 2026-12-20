@@ -1,8 +1,9 @@
 // Application state: the device model, selection, view options, mesh and undo history.
-import { makeModel, TEMPLATES } from './templates.js';
+import { makeModel, templateOptions, TEMPLATES } from './templates.js';
 import { PART_TYPES, modelBox, halfExtents, validateParams } from './geometry.js';
 import { MATERIAL_MAP, isSemiconductor } from './materials.js';
 import { round } from './util.js';
+import { attachResize } from './attach.js';
 
 const LS_KEY = 'nanostudio.model.v1';
 
@@ -12,6 +13,7 @@ function normalizeModel(m) {
   for (const p of m.parts) {
     if (!p || !PART_TYPES[p.type] || typeof p.params !== 'object') return null;
     const params = { ...PART_TYPES[p.type].defaults, cx: 0, cy: 0, cz: 0, ...p.params };
+    if (p.type === 'wrap' && p.params.tt == null) params.tt = params.t; // files saved before top thickness existed
     if (validateParams(p.type, params)) return null;
     parts.push({
       id: String(p.id || `p${parts.length + 1}`),
@@ -30,7 +32,8 @@ function normalizeModel(m) {
   return {
     version: 1,
     name: String(m.name || 'Device').replace(/[^\w\- ]/g, '').slice(0, 60) || 'Device',
-    template: m.template || null,
+    template: TEMPLATES[m.template] ? m.template : null,
+    templateOptions: TEMPLATES[m.template] ? templateOptions(m.template, m.templateOptions) : {},
     unit: 'nm',
     parts,
     mesh: {
@@ -63,6 +66,7 @@ export class Store {
       grid: true,
       perspective: true,
       moveTool: false,
+      attach: true, // resizing a solid keeps its neighbours attached
       clip: { enabled: false, axis: 'x', pos: 0, flip: false },
     };
   }
@@ -71,8 +75,9 @@ export class Store {
   on(evt, fn) { (this.handlers[evt] ||= []).push(fn); }
   emit(evt, data) { (this.handlers[evt] || []).forEach((fn) => fn(data)); }
 
-  log(text, level = 'info') {
-    const m = { time: new Date(), text, level };
+  /** key: a later message with the same key replaces this one (keeps repeated edits to one line). */
+  log(text, level = 'info', key = null) {
+    const m = { time: new Date(), text, level, key };
     this.messages.push(m);
     this.emit('log', m);
   }
@@ -213,12 +218,26 @@ export class Store {
         return false;
       }
     }
+    // Keep neighbours attached: a size change carries the touching solids with it.
+    let follow = { changes: [], skipped: [] };
+    const sizeKeys = PART_TYPES[p.type].fields.map((f) => f.key);
+    if (patch.params && this.view.attach && Object.keys(patch.params).some((k) => sizeKeys.includes(k))) {
+      follow = attachResize(this.parts, p, { ...p.params, ...patch.params });
+    }
     this.commit(label || `Edit ${p.name}`, (m) => {
       const q = m.parts.find((x) => x.id === id);
       const { params, ...rest } = patch;
       Object.assign(q, rest);
       if (params) Object.assign(q.params, params);
+      for (const c of follow.changes) Object.assign(m.parts.find((x) => x.id === c.id).params, c.params);
     }, { geometry: !!patch.params });
+    if (follow.changes.length) {
+      const n = follow.changes.length;
+      this.log(`Resized “${p.name}”: ${n} neighbouring object${n > 1 ? 's' : ''} moved or stretched to stay attached.`, 'info', 'attach:' + id);
+    }
+    if (follow.skipped.length) {
+      this.log(`Could not keep ${follow.skipped.map((s) => `“${s}”`).join(', ')} attached (it would vanish); left unchanged.`, 'warn');
+    }
     return true;
   }
 
@@ -269,13 +288,15 @@ export class Store {
     this.commit('Rename model', (m) => { m.name = clean; }, { geometry: false });
   }
 
-  loadTemplate(key) {
+  /** options: template options such as { sheets: 4 }; omitted ones take their defaults. */
+  loadTemplate(key, options) {
     const t = TEMPLATES[key];
     if (!t) return;
-    this.commit(`Load ${t.label}`, () => { this.model = makeModel(key); });
+    this.commit(`Load ${t.label}`, () => { this.model = makeModel(key, options); });
     this.selectedId = null;
     this.setTreeNode('geom');
-    this.log(`Loaded template “${t.label}” (${this.parts.length} domains). ${t.description}`);
+    const chosen = (t.options || []).map((o) => `${o.label.toLowerCase()}: ${this.model.templateOptions[o.key]}`).join(', ');
+    this.log(`Loaded template “${t.label}”${chosen ? ` with ${chosen}` : ''} (${this.parts.length} domains). ${t.description}`);
     this.emit('fit');
   }
 

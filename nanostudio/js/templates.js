@@ -11,7 +11,38 @@ const cylinder = (name, [cx, cy, cz], r, L, material, doping = null) =>
 const tube = (name, [cx, cy, cz], ri, ro, L, material) =>
   ({ name, type: 'tube', params: { cx, cy, cz, ri, ro, L, axis: 'x' }, material, doping: null, visible: true });
 const wrap = (name, [cx, cy, cz], wi, hi, t, L, material) =>
-  ({ name, type: 'wrap', params: { cx, cy, cz, wi, hi, t, L, axis: 'x' }, material, doping: null, visible: true });
+  ({ name, type: 'wrap', params: { cx, cy, cz, wi, hi, t, tt: t, L, axis: 'x' }, material, doping: null, visible: true });
+const frame = (name, [cx, cy, cz], wi, hi, t, tt, L, material) =>
+  ({ name, type: 'frame', params: { cx, cy, cz, wi, hi, t, tt, L, axis: 'x' }, material, doping: null, visible: true });
+
+/** Stacked nanosheets: each sheet has its own oxide and gate sleeve; stacked gate sleeves form one gate. */
+function nanosheetStack(sheets = 3) {
+  const W = 24, ts = 6, tox = 1.5, Lg = 20, Lsp = 6; // sheet width and thickness, oxide, gate and spacer length
+  const gSide = 5, gWall = 3.5;                      // gate metal beside a sheet / above and below it
+  const pitch = ts + 2 * tox + 2 * gWall;            // 16 nm from sheet to sheet
+  const height = sheets * pitch;
+  const width = W + 2 * tox + 2 * gSide;
+  const xsp = Lg / 2 + Lsp / 2;
+  const xsd = Lg / 2 + Lsp;
+  const parts = [
+    block('Buried oxide', [0, 0, -7.5], [80, 55, 15], 'SiO2'),
+    block('Source', [-(xsd + 40) / 2, 0, height / 2], [40 - xsd, width, height], 'Si', N(1e20)),
+    block('Drain', [(xsd + 40) / 2, 0, height / 2], [40 - xsd, width, height], 'Si', N(1e20)),
+  ];
+  for (let k = 1; k <= sheets; k++) {
+    const z = pitch * (k - 0.5);
+    parts.push(
+      block(`Nanosheet ${k}`, [0, 0, z], [2 * xsd, W, ts], 'Si', P(1e15)),
+      frame(`Gate oxide ${k}`, [0, 0, z], W, ts, tox, tox, Lg, 'HfO2'),
+      frame(`Gate ${k}`, [0, 0, z], W + 2 * tox, ts + 2 * tox, gSide, gWall, Lg, 'TiN'),
+      frame(`Spacer ${k} (source)`, [-xsp, 0, z], W, ts, tox + gSide, tox + gWall, Lsp, 'Si3N4'),
+      frame(`Spacer ${k} (drain)`, [xsp, 0, z], W, ts, tox + gSide, tox + gWall, Lsp, 'Si3N4'));
+  }
+  parts.push(
+    block('Source contact', [-29, 0, height + 5], [14, 27, 10], 'W'),
+    block('Drain contact', [29, 0, height + 5], [14, 27, 10], 'W'));
+  return parts;
+}
 
 export const TEMPLATES = {
   planar: {
@@ -65,15 +96,35 @@ export const TEMPLATES = {
       block('Drain contact', [43, 0, 0], [6, 24, 24], 'W'),
     ],
   },
+  sheet: {
+    label: 'Nanosheet FET',
+    file: 'NanosheetFET',
+    description: 'Stacked silicon nanosheets, each 24 nm wide and 6 nm thick and fully surrounded by gate oxide and gate. Wide sheets carry more current than nanowires; more sheets add drive current in the same footprint.',
+    options: [{ key: 'sheets', label: 'Number of sheets', min: 1, max: 6, default: 3 }],
+    build: (o) => nanosheetStack(o.sheets),
+  },
 };
 
-export function makeModel(key) {
-  const t = TEMPLATES[key] || TEMPLATES.finfet;
-  const parts = t.build().map((p, i) => ({ id: 'p' + (i + 1), ...p }));
+/** Template options as whole numbers inside their allowed range; missing ones get the default. */
+export function templateOptions(key, given = {}) {
+  const out = {};
+  for (const o of TEMPLATES[key]?.options || []) {
+    const v = Math.round(Number(given?.[o.key]));
+    out[o.key] = Number.isFinite(v) ? Math.min(o.max, Math.max(o.min, v)) : o.default;
+  }
+  return out;
+}
+
+export function makeModel(key, given) {
+  if (!TEMPLATES[key]) key = 'finfet';
+  const t = TEMPLATES[key];
+  const options = templateOptions(key, given);
+  const parts = t.build(options).map((p, i) => ({ id: 'p' + (i + 1), ...p }));
   return {
     version: 1,
     name: t.file,
     template: key,
+    templateOptions: options,
     unit: 'nm',
     parts,
     mesh: { preset: 'normal', custom: false, hmax: 4 },

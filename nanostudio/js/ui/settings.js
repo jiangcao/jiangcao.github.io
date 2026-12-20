@@ -19,7 +19,7 @@ export class Settings {
     this.pending = false;
     const rr = () => this.schedule();
     for (const evt of ['model', 'tree', 'selection', 'mesh']) store.on(evt, rr);
-    store.on('view', (p) => { if ('meshColor' in p || 'colorBy' in p) rr(); });
+    store.on('view', (p) => { if ('meshColor' in p || 'colorBy' in p || 'attach' in p) rr(); });
     store.on('livemove', (m) => this.liveMove(m));
     this.render();
   }
@@ -110,14 +110,29 @@ export class Settings {
       h('tbody', null, rows));
   }
 
+  /** One row per template option: a label and a button for each allowed value. */
+  templateOptionRows(key) {
+    const s = this.store;
+    const current = s.model.template === key ? s.model.templateOptions || {} : {};
+    return (TEMPLATES[key].options || []).map((o) => {
+      const values = [];
+      for (let v = o.min; v <= o.max; v++) values.push([v, String(v)]);
+      return h('div', { class: 'tplopt' }, h('span', null, o.label),
+        this.seg(values, current[o.key], (v) => s.loadTemplate(key, { ...current, [o.key]: v })));
+    });
+  }
+
   templateCards() {
-    return h('div', { class: 'tplgrid' }, Object.entries(TEMPLATES).map(([key, t]) =>
+    const s = this.store;
+    return h('div', { class: 'tplgrid' }, Object.entries(TEMPLATES).map(([key, t]) => [
       h('button', {
-        class: 'tplcard' + (this.store.model.template === key ? ' current' : ''), type: 'button',
-        onclick: () => this.store.loadTemplate(key),
+        class: 'tplcard' + (s.model.template === key ? ' current' : ''), type: 'button',
+        onclick: () => s.loadTemplate(key, s.model.template === key ? s.model.templateOptions : undefined),
       },
-      h('span', { class: 'tpl-icon', html: ICONS[{ planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa' }[key]] }),
-      h('span', { class: 'tpl-text' }, h('b', null, t.label), h('span', null, t.description)))));
+      h('span', { class: 'tpl-icon', html: ICONS[{ planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa', sheet: 'tplSheet' }[key]] }),
+      h('span', { class: 'tpl-text' }, h('b', null, t.label), h('span', null, t.description))),
+      this.templateOptionRows(key),
+    ]));
   }
 
   domainTable() {
@@ -235,7 +250,13 @@ export class Settings {
     return [
       this.head(ICONS[p.type], p.name, `${def.label} · domain ${idx + 1}`),
       this.sec('Label', this.field('Name', nameInput)),
-      this.sec('Size and Shape', ...shape, h('p', { class: 'note' }, def.hint)),
+      this.sec('Size and Shape', ...shape,
+        h('label', { class: 'check', title: 'Neighbouring solids move or stretch with this one, so resizing never opens a gap.' },
+          h('input', { type: 'checkbox', checked: s.view.attach, onchange: (e) => s.setView({ attach: e.target.checked }) }),
+          'Keep neighbours attached'),
+        h('p', { class: 'note' }, s.view.attach
+          ? 'Resizing carries the rest of the device along: solids beyond a moved face shift, solids across it stretch. No gaps open.'
+          : 'Only this object changes. Neighbours stay where they are, so gaps or overlaps can appear.')),
       this.sec('Position',
         this.field('Center x', this.num(p.params.cx, setParam('cx'), 'cx'), 'nm'),
         this.field('Center y', this.num(p.params.cy, setParam('cy'), 'cy'), 'nm'),
@@ -272,6 +293,8 @@ export class Settings {
       this.sec('Units',
         this.field('Length unit', h('select', { class: 'inp', disabled: true }, h('option', null, 'nm'))),
         h('p', { class: 'note' }, `Device size ${dim(0)} × ${dim(1)} × ${dim(2)} nm. x runs from source to drain, y across the width, z is vertical.`)),
+      TEMPLATES[s.model.template]?.options ? this.sec('Template Options', ...this.templateOptionRows(s.model.template),
+        h('p', { class: 'note' }, `Picking a value rebuilds the device from the ${TEMPLATES[s.model.template].label} template, replacing your edits. Undo brings them back.`)) : null,
       this.sec('Domains', this.domainTable(),
         h('p', { class: 'note' }, 'Click a row, or click a solid in the Graphics window, to edit it.')),
       this.sec('Add Object', this.addButtons(),

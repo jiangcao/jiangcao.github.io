@@ -49,11 +49,25 @@ export const PART_TYPES = {
     fields: [
       { key: 'wi', label: 'Inner width' },
       { key: 'hi', label: 'Inner height' },
-      { key: 't', label: 'Thickness' },
+      { key: 't', label: 'Side thickness' },
+      { key: 'tt', label: 'Top thickness' },
       { key: 'L', label: 'Length' },
     ],
-    defaults: { wi: 8, hi: 20, t: 3, L: 20, axis: 'x' },
+    defaults: { wi: 8, hi: 20, t: 3, tt: 3, L: 20, axis: 'x' },
     hint: 'Three-sided shell (∩ profile) that wraps a fin: tri-gate oxide, gate, spacers.',
+  },
+  frame: {
+    label: 'Sleeve',
+    hasAxis: true,
+    fields: [
+      { key: 'wi', label: 'Inner width' },
+      { key: 'hi', label: 'Inner height' },
+      { key: 't', label: 'Side thickness' },
+      { key: 'tt', label: 'Top/bottom thickness' },
+      { key: 'L', label: 'Length' },
+    ],
+    defaults: { wi: 24, hi: 6, t: 3, tt: 3, L: 20, axis: 'x' },
+    hint: 'Rectangular shell closed on all four sides: gate-all-around oxide, gate and spacers around a nanosheet.',
   },
 };
 
@@ -68,7 +82,8 @@ function localHalf(part) {
     case 'block': return [p.sy / 2, p.sz / 2, p.sx / 2];
     case 'cylinder': return [p.r, p.r, p.L / 2];
     case 'tube': return [p.ro, p.ro, p.L / 2];
-    case 'wrap': return [p.wi / 2 + p.t, (p.hi + p.t) / 2, p.L / 2];
+    case 'wrap': return [p.wi / 2 + p.t, (p.hi + p.tt) / 2, p.L / 2];
+    case 'frame': return [p.wi / 2 + p.t, p.hi / 2 + p.tt, p.L / 2];
     default: return [1, 1, 1];
   }
 }
@@ -112,7 +127,8 @@ export function partVolume(part) {
     case 'block': return p.sx * p.sy * p.sz;
     case 'cylinder': return Math.PI * p.r * p.r * p.L;
     case 'tube': return Math.PI * (p.ro * p.ro - p.ri * p.ri) * p.L;
-    case 'wrap': return ((p.wi + 2 * p.t) * (p.hi + p.t) - p.wi * p.hi) * p.L;
+    case 'wrap': return ((p.wi + 2 * p.t) * (p.hi + p.tt) - p.wi * p.hi) * p.L;
+    case 'frame': return ((p.wi + 2 * p.t) * (p.hi + 2 * p.tt) - p.wi * p.hi) * p.L;
     default: return 0;
   }
 }
@@ -180,7 +196,7 @@ export function buildRenderGeometry(part) {
     }
     case 'wrap': {
       const wo = p.wi + 2 * p.t;
-      const H = p.hi + p.t;
+      const H = p.hi + p.tt;
       const y0 = -H / 2;
       const s = new THREE.Shape();
       s.moveTo(-wo / 2, y0);
@@ -192,6 +208,21 @@ export function buildRenderGeometry(part) {
       s.lineTo(wo / 2, H / 2);
       s.lineTo(-wo / 2, H / 2);
       s.closePath();
+      const g = new THREE.ExtrudeGeometry(s, { depth: p.L, bevelEnabled: false, steps: 1 });
+      g.translate(0, 0, -p.L / 2);
+      return applyFrame(g, f);
+    }
+    case 'frame': {
+      const rect = (path, w, hgt) => {
+        path.moveTo(-w / 2, -hgt / 2);
+        path.lineTo(w / 2, -hgt / 2);
+        path.lineTo(w / 2, hgt / 2);
+        path.lineTo(-w / 2, hgt / 2);
+        path.closePath();
+        return path;
+      };
+      const s = rect(new THREE.Shape(), p.wi + 2 * p.t, p.hi + 2 * p.tt);
+      s.holes.push(rect(new THREE.Path(), p.wi, p.hi));
       const g = new THREE.ExtrudeGeometry(s, { depth: p.L, bevelEnabled: false, steps: 1 });
       g.translate(0, 0, -p.L / 2);
       return applyFrame(g, f);
@@ -324,10 +355,19 @@ export function crossSection(part, h) {
       break;
     case 'wrap': {
       const wo = p.wi + 2 * p.t;
-      const H = p.hi + p.t;
+      const H = p.hi + p.tt;
       const A = subdivide([-wo / 2, -p.wi / 2, p.wi / 2, wo / 2], h);
       const B = subdivide([-H / 2, -H / 2 + p.hi, H / 2], h);
       cs = rectilinear(A, B, (a, b) => !(Math.abs(a) < p.wi / 2 && b < -H / 2 + p.hi));
+      L = p.L;
+      break;
+    }
+    case 'frame': {
+      const wo = p.wi / 2 + p.t;
+      const ho = p.hi / 2 + p.tt;
+      const A = subdivide([-wo, -p.wi / 2, p.wi / 2, wo], h);
+      const B = subdivide([-ho, -p.hi / 2, p.hi / 2, ho], h);
+      cs = rectilinear(A, B, (a, b) => !(Math.abs(a) < p.wi / 2 && Math.abs(b) < p.hi / 2));
       L = p.L;
       break;
     }
