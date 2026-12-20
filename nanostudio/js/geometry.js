@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { mergeGeometries, toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 import { frameOf, localHalf } from './shapes.js';
+import { profileLoops } from './profile.js';
 
 export * from './shapes.js';
 export { crossSection } from './section.js';
@@ -46,6 +47,22 @@ function roundRect(path, hw, hh, r) {
   path.absarc(hw - r, hh - r, r, 0, Math.PI / 2, false);
   path.absarc(-hw + r, hh - r, r, Math.PI / 2, Math.PI, false);
   path.absarc(-hw + r, -hh + r, r, Math.PI, 1.5 * Math.PI, false);
+  path.closePath();
+  return path;
+}
+
+/** Boundary pieces (lines and arcs, see profile.js) as a Three.js path. */
+function piecesToPath(path, pieces) {
+  let started = false;
+  for (const pc of pieces) {
+    if (pc.line) {
+      if (!started) { path.moveTo(pc.line[0], pc.line[1]); started = true; } else path.lineTo(pc.line[0], pc.line[1]);
+    } else {
+      const [cx, cy, r, a0, a1] = pc.arc;
+      if (!started) { path.moveTo(cx + r * Math.cos(a0), cy + r * Math.sin(a0)); started = true; }
+      path.absarc(cx, cy, r, a0, a1, a1 < a0);
+    }
+  }
   path.closePath();
   return path;
 }
@@ -103,6 +120,13 @@ export function buildRenderGeometry(part) {
       const g = new THREE.ExtrudeGeometry(s, { depth: p.L, bevelEnabled: false, steps: 1 });
       g.translate(0, 0, -p.L / 2);
       return applyFrame(g, f);
+    }
+    case 'profile': {
+      const [outer, ...holes] = profileLoops(p);
+      const s = piecesToPath(new THREE.Shape(), outer);
+      for (const hole of holes) s.holes.push(piecesToPath(new THREE.Path(), hole));
+      const curved = [p.outer, ...(p.holes || [])].some((loop) => loop.some((v) => v[2] > 0));
+      return extrude(s, p.L, f, curved);
     }
     case 'frame': {
       const s = roundRect(new THREE.Shape(), p.wi / 2 + p.t, p.hi / 2 + p.tt, p.rco);

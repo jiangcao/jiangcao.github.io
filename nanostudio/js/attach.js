@@ -10,7 +10,7 @@
 //   - strictly between two faces: their common shift, or none when the faces move apart
 //     or together (the solid itself absorbs the change there).
 // Round solids on the same axis as an edited cylinder or tube follow radially instead.
-import { frameOf, validateParams, clampRadii } from './geometry.js';
+import { frameOf, validateParams, clampRadii, localHalf } from './geometry.js';
 import { round } from './util.js';
 
 const TOL = 1e-6;
@@ -44,6 +44,10 @@ export function faceCoords(type, p) {
     const b0 = c[kb] - H / 2;
     out[ka] = [c[ka] - wo, c[ka] - p.wi / 2, c[ka] + p.wi / 2, c[ka] + wo];
     out[kb] = [b0, b0 + p.hi, b0 + H];
+  } else if (type === 'profile') {
+    const [ha, hb] = localHalf({ type, params: p });
+    out[ka] = [c[ka] - ha, c[ka] + ha];
+    out[kb] = [c[kb] - hb, c[kb] + hb];
   } else if (type === 'frame') {
     const wo = p.wi / 2 + p.t;
     const ho = p.hi / 2 + p.tt;
@@ -119,6 +123,10 @@ function adapt(q, shift, radial) {
         } else p[CK[ka]] = (a[1] + a[2]) / 2; // legs would differ: keep the opening on the fin
         p[CK[kb]] = b[0] + (hi + tt) / 2;
       }
+    } else if (q.type === 'profile') {
+      // a drawn cross-section is not stretched: it moves with the faces around it
+      rigid(ka);
+      rigid(kb);
     } else if (q.type === 'frame') {
       const a = M[ka];
       const b = M[kb];

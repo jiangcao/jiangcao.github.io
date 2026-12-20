@@ -13,6 +13,7 @@ import warnings
 from . import materials as _materials
 from .materials import MATERIALS, check_material, is_semiconductor
 from .templates import TEMPLATES, TEMPLATE_ALIASES, template_options
+from . import profile as _profile
 
 UNIT = "nm"
 AXES = ("x", "y", "z")
@@ -47,9 +48,14 @@ PART_TYPES = {
         "names": {"inner_width": "wi", "inner_height": "hi", "thickness": "t",
                   "top_thickness": "tt", "length": "L", "inner_radius": "rci", "outer_radius": "rco"},
     },
+    "profile": {
+        "label": "Profile", "keys": ["L"], "zero": set(),
+        "defaults": {"L": 20, "axis": "x", "outer": [[-5, -10], [5, -10], [3, 10, 1.5], [-3, 10, 1.5]], "holes": []},
+        "names": {"length": "L"},
+    },
 }
 TYPE_NAMES = {"block": "block", "cylinder": "cylinder", "tube": "tube", "wrap": "wrap",
-              "wrap_gate": "wrap", "sleeve": "frame", "frame": "frame"}
+              "wrap_gate": "wrap", "sleeve": "frame", "frame": "frame", "profile": "profile"}
 PUBLIC_TYPE = {"frame": "sleeve"}
 
 SIZE_PRESETS = {
@@ -138,6 +144,10 @@ def validate_params(type_, p):
             raise ValueError(f"{label} must be positive, got {v}")
     if p.get("axis", "x") not in AXES:
         raise ValueError(f"axis must be one of x, y, z, got {p.get('axis')!r}")
+    if type_ == "profile":
+        err = _profile.validate_profile(p.get("outer"), p.get("holes") or [])
+        if err:
+            raise ValueError(err)
     if type_ == "tube" and not p["ri"] < p["ro"]:
         raise ValueError("inner_radius must be smaller than outer_radius")
     lim = _max_radii(type_, p)
@@ -303,6 +313,47 @@ class Part:
         self.set(sx=x, sy=y, sz=z)
 
     @property
+    def outline(self):
+        """Profile outline: [(a, b) or (a, b, corner_radius), ...] in nm, around the part centre."""
+        self._require("profile", "outline")
+        return [tuple(v) for v in self._data["params"]["outer"]]
+
+    @outline.setter
+    def outline(self, points):
+        self.set_profile(points, self._data["params"].get("holes") or [])
+
+    @property
+    def holes(self):
+        """Profile holes: a list of point lists like the outline."""
+        self._require("profile", "holes")
+        return [[tuple(v) for v in h] for h in self._data["params"].get("holes") or []]
+
+    @holes.setter
+    def holes(self, loops):
+        self.set_profile(self._data["params"]["outer"], loops)
+
+    def set_profile(self, outline, holes=()):
+        """New cross-section for a profile part. It is re-centred on the part centre and the
+        centre moves to match, so the shape stays where its coordinates put it."""
+        self._require("profile", "set_profile")
+        outer = [list(map(float, v)) for v in outline]
+        hl = [[list(map(float, v)) for v in h] for h in holes or []]
+        err = _profile.validate_profile(outer, hl)
+        if err:
+            raise ValueError(err)
+        outer, hl, (da, db) = _profile.recenter(outer, hl)
+        p = dict(self._data["params"])
+        ka, kb, _ = _FRAMES[p.get("axis", "x")]
+        sa = -1 if p.get("axis", "x") == "y" else 1  # the y-axis frame's a runs along -x
+        c = [p["cx"], p["cy"], p["cz"]]
+        c[ka] += sa * da
+        c[kb] += db
+        p.update(outer=outer, holes=hl, cx=_clean(round(c[0], 6)), cy=_clean(round(c[1], 6)), cz=_clean(round(c[2], 6)))
+        validate_params("profile", p)
+        self._data["params"] = p
+        return self
+
+    @property
     def axis(self):
         return self._data["params"].get("axis", "x")
 
@@ -359,6 +410,9 @@ class Part:
         shape = ", ".join(f"{n}={_fmt(self._data['params'][k])}" for n, k in PART_TYPES[self._data["type"]]["names"].items())
         if self._data["type"] == "block":
             shape = f"size={_fmt_tuple(self.size)}" + (f", {shape}" if self._data["params"].get("rc") else "")
+        if self._data["type"] == "profile":
+            q = self._data["params"]
+            shape = f"length={_fmt(q['L'])}, {len(q['outer'])} points" + (f", {len(q['holes'])} hole{'s' if len(q['holes']) > 1 else ''}" if q.get("holes") else "")
         return f"<Part {self.name!r} {self.type} {self.material} center={_fmt_tuple(self.center)} {shape}>"
 
 
@@ -565,6 +619,9 @@ class Model:
         params = {"cx": 0, "cy": 0, "cz": 0, **spec["defaults"]}
         cx, cy, cz = center
         params.update(cx=float(cx), cy=float(cy), cz=float(cz))
+        if type_ == "profile":
+            outline = shape.pop("outline", None) or spec["defaults"]["outer"]
+            holes = shape.pop("holes", None) or []
         for k, v in shape.items():
             if k == "size" and type_ == "block":
                 params["sx"], params["sy"], params["sz"] = (float(x) for x in v)
@@ -584,7 +641,15 @@ class Model:
                 "params": {k: _clean(v) for k, v in params.items()},
                 "material": mat, "doping": dop, "visible": True}
         self._data["parts"].append(data)
-        return Part(self, data)
+        part = Part(self, data)
+        if type_ == "profile":
+            try:
+                part.set_profile(outline, holes)
+            except ValueError:
+                self._data["parts"].remove(data)
+                self._data["nextId"] -= 1
+                raise
+        return part
 
     def add_block(self, name, center, size, material="SiO2", doping=None, corner_radius=0, axis="x"):
         """Rectangular solid; corner_radius rounds the four edges along `axis`."""
@@ -614,6 +679,12 @@ class Model:
                         inner_height=inner_height, thickness=thickness,
                         top_thickness=thickness if top_thickness is None else top_thickness,
                         length=length, inner_radius=inner_radius, outer_radius=outer_radius, axis=axis)
+
+    def add_profile(self, name, center, outline, length, holes=(), axis="x", material="Si", doping=None):
+        """Solid with a drawn cross-section: outline = [(a, b) or (a, b, corner_radius), ...] in nm,
+        holes = list of such point lists. For axis 'x' the points are (y, z) relative to `center`."""
+        return self.add("profile", name, center, material, doping, outline=outline, holes=holes,
+                        length=length, axis=axis)
 
     def remove(self, key):
         """Remove a part (by name, id, domain number or Part)."""
@@ -727,6 +798,8 @@ def _half_extents(p):
         ha = hb = q["ro"]
     elif t == "wrap":
         ha, hb = q["wi"] / 2 + q["t"], (q["hi"] + q["tt"]) / 2
+    elif t == "profile":
+        ha, hb = _profile.half_size(q["outer"])
     else:
         ha, hb = q["wi"] / 2 + q["t"], q["hi"] / 2 + q["tt"]
     out = [0, 0, 0]

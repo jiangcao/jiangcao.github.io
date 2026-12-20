@@ -1,6 +1,7 @@
 // Application state: the device model, selection, view options, mesh and undo history.
 import { makeModel, templateOptions, TEMPLATES } from './templates.js';
-import { PART_TYPES, modelBox, halfExtents, validateParams, clampRadii, RADIUS_KEYS } from './geometry.js';
+import { PART_TYPES, modelBox, halfExtents, validateParams, clampRadii, RADIUS_KEYS, frameOf } from './geometry.js';
+import { recenterProfile } from './profile.js';
 import { MATERIAL_MAP, isSemiconductor, registerMaterials, removeMaterials, loadLibrary, onMaterialsChange } from './materials.js';
 import { parseMaterialDb } from './materialDb.js';
 import { round } from './util.js';
@@ -251,8 +252,8 @@ export class Store {
     while (this.parts.some((p) => p.name === `${def.label} ${n}`)) n++;
     const part = {
       id: null, name: `${def.label} ${n}`, type, params,
-      material: type === 'block' ? 'SiO2' : type === 'cylinder' ? 'Si' : 'TiN',
-      doping: type === 'cylinder' ? { type: 'p', conc: 1e15 } : null,
+      material: type === 'block' ? 'SiO2' : type === 'cylinder' || type === 'profile' ? 'Si' : 'TiN',
+      doping: type === 'cylinder' || type === 'profile' ? { type: 'p', conc: 1e15 } : null,
       visible: true,
     };
     this.commit(`Add ${part.name}`, (m) => {
@@ -323,6 +324,26 @@ export class Store {
       this.log(`Could not keep ${follow.skipped.map((s) => `“${s}”`).join(', ')} attached (it would vanish); left unchanged.`, 'warn');
     }
     return true;
+  }
+
+  /**
+   * New cross-section for a profile part. The outline is re-centred on the part centre and
+   * the centre moves to match, so the solid stays where it was drawn.
+   */
+  setProfile(id, outer, holes, label = 'Edit cross-section') {
+    const p = this.part(id);
+    if (!p || p.type !== 'profile') return false;
+    const r = recenterProfile({ outer, holes });
+    const f = frameOf(p);
+    const [da, db] = r.shift;
+    return this.updatePart(id, {
+      params: {
+        outer: r.outer, holes: r.holes,
+        cx: +(p.params.cx + f.a[0] * da + f.b[0] * db).toFixed(6),
+        cy: +(p.params.cy + f.a[1] * da + f.b[1] * db).toFixed(6),
+        cz: +(p.params.cz + f.a[2] * da + f.b[2] * db).toFixed(6),
+      },
+    }, label);
   }
 
   assignMaterial(id, matId) {

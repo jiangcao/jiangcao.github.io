@@ -6,6 +6,7 @@ import { SIZE_PRESETS } from './mesher.js';
 import { MeshClient } from './meshClient.js';
 import { PyClient } from './pyClient.js';
 import { PythonPanel, EXAMPLES } from './ui/pythonPanel.js';
+import { Sketcher } from './ui/sketcher.js';
 import { MATERIALS, MATERIAL_MAP, CATEGORY_LABEL, customMaterials } from './materials.js';
 import { toDbJson } from './materialDb.js';
 import { TEMPLATES } from './templates.js';
@@ -35,6 +36,7 @@ function assignToSelection(matId) {
 }
 
 const meshClient = new MeshClient();
+const sketcher = new Sketcher(store);
 const pyClient = new PyClient();
 let pythonPanel = null;
 
@@ -156,6 +158,7 @@ function contextMenu(at, id) {
       ? { label: 'Exit Focus', icon: ICONS.focus, hint: 'Esc', run: () => toggleFocus() }
       : { label: 'Focus on this object', icon: ICONS.focus, hint: 'I', run: () => { if (store.view.isolate) store.setView({ isolate: null }); toggleFocus(id); } },
     { label: 'Zoom to', icon: ICONS.target, run: () => viewport.focusPart(id) },
+    p.type === 'profile' ? { label: 'Edit cross-section…', icon: ICONS.profile, run: () => sketcher.open(id) } : null,
     { label: 'Rename', icon: ICONS.model, run: () => tree.startRename('part:' + id) },
     { label: 'Duplicate', icon: ICONS.duplicate, hint: 'Ctrl D', run: () => store.duplicatePart(id) },
     { label: p.visible ? 'Hide' : 'Show', icon: p.visible ? ICONS.eyeOff : ICONS.eye, run: () => store.setVisible(id, !p.visible) },
@@ -212,7 +215,10 @@ const defs = {
     },
   },
   ...Object.fromEntries(Object.entries(PART_TYPES).map(([type, def]) => [
-    'add:' + type, { label: def.label, icon: type, title: `Add a ${def.label.toLowerCase()} — ${def.hint}`, run: () => store.addPart(type) },
+    'add:' + type, {
+      label: def.label, icon: type, title: `Add a ${def.label.toLowerCase()} — ${def.hint}`,
+      run: () => { const p = store.addPart(type); if (type === 'profile') sketcher.open(p.id); },
+    },
   ])),
   duplicate: { label: 'Duplicate', icon: 'duplicate', title: 'Duplicate the selected object (Ctrl/⌘ D)', run: () => store.duplicatePart(store.selectedId), enabled: hasSel },
   delete: { label: 'Delete', icon: 'trash', title: 'Delete the selected object (Del)', run: () => store.deletePart(store.selectedId), enabled: hasSel },
@@ -349,7 +355,7 @@ const tabs = [
   {
     id: 'home', label: 'Home', groups: [
       { label: 'Model', items: ['new', ['open', 'save']] },
-      { label: 'Geometry', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame'] },
+      { label: 'Geometry', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame', 'add:profile'] },
       { label: 'Edit', items: [['duplicate', 'delete', 'move'], ['focus', 'attach'], ['undo', 'redo']] },
       { label: 'Materials', items: ['materialsMenu'] },
       { label: 'Mesh', items: ['buildMesh', ['meshSize', 'clearMesh']] },
@@ -359,7 +365,7 @@ const tabs = [
   {
     id: 'geometry', label: 'Geometry', groups: [
       { label: 'Device Templates', items: ['tplPlanar', 'tplFinfet', 'tplGaa', 'tplSheet'] },
-      { label: 'Primitives', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame'] },
+      { label: 'Primitives', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame', 'add:profile'] },
       { label: 'Operations', items: ['focus', 'move', 'attach', 'duplicate', 'delete'] },
       { label: 'Plot', items: ['showGeometry'] },
     ],
@@ -407,6 +413,7 @@ const tabs = [
 
 const actions = {
   buildMesh, clearMesh, contextMenu, toggleFocus, openFile,
+  editProfile: (id) => sketcher.open(id),
   showBottom: (t) => showBottom(t),
   python: () => pythonPanel,
   loadMaterialDb, exportMaterialDb,

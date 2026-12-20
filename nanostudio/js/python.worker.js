@@ -4,7 +4,7 @@
 import { meshModel } from './mesher.js';
 
 const PYODIDE = 'https://cdn.jsdelivr.net/pyodide/v0.29.5/full/';
-const PACKAGE = ['__init__.py', 'materials.py', 'templates.py', 'model.py', 'script.py'];
+const PACKAGE = ['__init__.py', 'materials.py', 'profile.py', 'templates.py', 'model.py', 'script.py'];
 
 let pyodide = null;
 let ready = null;

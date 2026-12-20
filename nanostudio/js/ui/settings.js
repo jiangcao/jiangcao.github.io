@@ -4,6 +4,8 @@ import { ICONS, matIcon } from './icons.js';
 import { MATERIALS, MATERIAL_MAP, PROPS, CATEGORY_LABEL, isSemiconductor, materialSources } from '../materials.js';
 import { PART_TYPES, partBox, partVolume, modelBox, boxDiagonal } from '../geometry.js';
 import { sweepLength } from '../section.js';
+import { profileBox } from '../profile.js';
+import { previewSvg } from './sketcher.js';
 import { TEMPLATES } from '../templates.js';
 import { SIZE_PRESETS, elementSize, sweepLayers, meshSettings } from '../mesher.js';
 import { displayColor, dopingColor, qualityColor } from '../colors.js';
@@ -204,6 +206,16 @@ export class Settings {
     nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') nameInput.blur(); });
 
     const shape = def.fields.map((f) => this.field(f.label, this.num(p.params[f.key], setParam(f.key), f.key), 'nm'));
+    if (p.type === 'profile') {
+      const b = profileBox(p.params);
+      shape.unshift(h('div', { class: 'profile-card' },
+        h('span', { class: 'profile-preview', html: previewSvg(p.params, 76) }),
+        h('div', null,
+          h('div', null, h('b', null, 'Cross-section')),
+          h('div', { class: 'note' }, `${fmtNum(round(b.max[0] - b.min[0], 3))} × ${fmtNum(round(b.max[1] - b.min[1], 3))} nm · ${p.params.outer.length} points`
+            + (p.params.holes?.length ? ` · ${p.params.holes.length} hole${p.params.holes.length > 1 ? 's' : ''}` : '')),
+          this.btn('Edit Cross-Section…', () => this.actions.editProfile(p.id), { icon: 'profile', cls: 'primary' }))));
+    }
     if (def.hasAxis && (!def.axisWhen || def.axisWhen(p.params))) {
       shape.push(this.field(def.axisLabel || 'Axis', this.seg([['x', 'x'], ['y', 'y'], ['z', 'z']], p.params.axis,
         (axis) => s.updatePart(p.id, { params: { axis } }, `Rotate ${p.name}`))));
@@ -620,6 +632,8 @@ export class Settings {
         ['m.add_tube(name, center, inner_radius, outer_radius, length)', 'Hollow cylinder'],
         ['m.add_wrap(name, center, inner_width, inner_height, thickness, length)', 'Tri-gate shell (∩)'],
         ['m.add_sleeve(name, center, inner_width, inner_height, thickness, length, inner_radius, outer_radius)', 'Four-sided shell'],
+        ['m.add_profile(name, center, outline=[(a, b), (a, b, r), …], length, holes=[…], axis)', 'Drawn cross-section (corner radius r)'],
+        ['p.outline = […]   p.holes = […]', 'Change a profile’s cross-section'],
         ['m.remove(name)   m.duplicate(name, offset=(0, 10, 0))', 'Remove or copy a part'],
       ])),
       this.sec('Editing Parts', ref([

@@ -26,6 +26,7 @@ export function showMenu(anchor, items) {
   closeMenu();
   const menu = h('div', { class: 'menu', role: 'menu' });
   for (const it of items) {
+    if (!it) continue;
     if (it === '-') menu.append(h('div', { class: 'menu-sep' }));
     else if (it.header) menu.append(h('div', { class: 'menu-header' }, it.header));
     else {

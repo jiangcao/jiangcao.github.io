@@ -25,7 +25,15 @@ def _part_call(p):
     q, t = p["params"], p["type"]
     names = {v: k for k, v in PART_TYPES[t]["names"].items()}
     args = [repr(p["name"]), f"center={_vec((q['cx'], q['cy'], q['cz']))}"]
-    if t == "block":
+    if t == "profile":
+        pts = lambda loop: "[" + ", ".join(_vec(v) for v in loop) + "]"
+        args.append(f"outline={pts(q['outer'])}")
+        if q.get("holes"):
+            args.append("holes=[" + ", ".join(pts(h) for h in q["holes"]) + "]")
+        args.append(f"length={_num(q['L'])}")
+        if q.get("axis", "x") != "x":
+            args.append(f"axis={q['axis']!r}")
+    elif t == "block":
         args.append(f"size={_vec((q['sx'], q['sy'], q['sz']))}")
         if q.get("rc"):
             args.append(f"corner_radius={_num(q['rc'])}")

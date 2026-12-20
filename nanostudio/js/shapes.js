@@ -1,5 +1,6 @@
 // Part types and their parameters: sizes, bounding boxes, volumes, validation.
 // No Three.js here, so the mesher (and its Web Worker) can use it too.
+import { validateProfile, profileBox, profileArea, PROFILE_PRESETS } from './profile.js';
 
 // Local frame of an extruded solid: (a, b) span the cross-section, c is the sweep axis.
 export const FRAMES = {
@@ -72,6 +73,14 @@ export const PART_TYPES = {
     defaults: { wi: 24, hi: 6, t: 3, tt: 3, L: 20, rci: 0, rco: 0, axis: 'x' },
     hint: 'Rectangular shell closed on all four sides: gate-all-around oxide, gate and spacers around a nanosheet. For an even wall, set the outer radius to inner radius + wall thickness.',
   },
+  profile: {
+    label: 'Profile',
+    hasAxis: true,
+    axisLabel: 'Sweep axis',
+    fields: [{ key: 'L', label: 'Length' }],
+    defaults: { L: 20, axis: 'x', outer: PROFILE_PRESETS.find((x) => x.key === 'trapezoid').outer, holes: [] },
+    hint: 'Any cross-section you draw (outline, holes, rounded corners), swept along the axis.',
+  },
 };
 
 export function frameOf(part) {
@@ -94,6 +103,10 @@ export function localHalf(part) {
     case 'tube': return [p.ro, p.ro, p.L / 2];
     case 'wrap': return [p.wi / 2 + p.t, (p.hi + p.tt) / 2, p.L / 2];
     case 'frame': return [p.wi / 2 + p.t, p.hi / 2 + p.tt, p.L / 2];
+    case 'profile': {
+      const b = profileBox(p);
+      return [Math.max(-b.min[0], b.max[0]), Math.max(-b.min[1], b.max[1]), p.L / 2];
+    }
     default: return [1, 1, 1];
   }
 }
@@ -144,6 +157,7 @@ export function partVolume(part) {
     case 'tube': return Math.PI * (p.ro * p.ro - p.ri * p.ri) * p.L;
     case 'wrap': return ((p.wi + 2 * p.t) * (p.hi + p.tt) - p.wi * p.hi) * p.L;
     case 'frame': return (roundRectArea(p.wi + 2 * p.t, p.hi + 2 * p.tt, p.rco) - roundRectArea(p.wi, p.hi, p.rci)) * p.L;
+    case 'profile': return profileArea(p) * p.L;
     default: return 0;
   }
 }
@@ -160,6 +174,10 @@ export function validateParams(type, p) {
   if (type === 'tube' && !(p.ri < p.ro)) return 'Inner radius must be smaller than the outer radius.';
   for (const k of ['cx', 'cy', 'cz']) if (!Number.isFinite(p[k])) return 'Position must be a number.';
   if (def.hasAxis && !FRAMES[p.axis]) return 'Axis must be x, y or z.';
+  if (type === 'profile') {
+    const err = validateProfile(p);
+    if (err) return err;
+  }
   const lim = maxRadii(type, p);
   if (type === 'block' && p.rc > lim.rc + 1e-9) return `Corner radius can be at most ${+lim.rc.toFixed(3)} nm (half the smaller side).`;
   if (type === 'frame' && p.rci > lim.rci + 1e-9) return `Inner corner radius can be at most ${+lim.rci.toFixed(3)} nm (half the opening).`;

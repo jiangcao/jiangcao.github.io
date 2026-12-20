@@ -3,6 +3,7 @@
 // with graded sizes and relaxed (see mesh2d.js). No Three.js here (runs in a Web Worker).
 import { frameOf, localHalf } from './shapes.js';
 import { meshRegion, roundRectPieces, circlePieces } from './mesh2d.js';
+import { profileLoops } from './profile.js';
 
 // ---------------------------------------------------------------- cross-sections for meshing
 
@@ -254,6 +255,7 @@ function curvedLoops(part) {
       return p.rci > 0 || p.rco > 0
         ? [roundRectPieces(p.wi / 2 + p.t, p.hi / 2 + p.tt, p.rco), roundRectPieces(p.wi / 2, p.hi / 2, p.rci)]
         : null;
+    case 'profile': return profileLoops(p);
     default: return null;
   }
 }
@@ -266,6 +268,7 @@ export function sectionKey(part, h, o) {
     case 'block': shape = [...localHalf(part).slice(0, 2), p.rc || 0]; break;
     case 'cylinder': shape = [p.r]; break;
     case 'tube': shape = [p.ri, p.ro]; break;
+    case 'profile': shape = [p.outer, p.holes || []]; break;
     default: shape = [p.wi, p.hi, p.t, p.tt, p.rci || 0, p.rco || 0];
   }
   return JSON.stringify([part.type, shape, h, o.cf, o.growth, o.relax, o.method]);
@@ -293,11 +296,13 @@ function quality2d(P, T) {
 export function section2d(part, h, o) {
   const p = part.params;
   const loops = curvedLoops(part);
-  if (loops && o.method !== 'structured') {
+  // Drawn profiles have no structured alternative: they are always remeshed.
+  if (loops && (o.method !== 'structured' || part.type === 'profile')) {
     try {
       const r = meshRegion(loops, { h, cf: o.cf, growth: o.growth, relax: o.relax });
       return { pts: r.pts, tris: r.tris, method: 'graded', qmin: r.qmin, qavg: r.qavg, iters: r.iters, interior: r.ni };
     } catch (err) {
+      if (part.type === 'profile') throw new Error(`Could not mesh the cross-section of “${part.name}”: ${err.message}`);
       console.warn('Graded remesh failed, using the structured mesher instead:', err);
     }
   }

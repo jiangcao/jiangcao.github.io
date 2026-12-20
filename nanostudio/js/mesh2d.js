@@ -17,12 +17,12 @@ import Constrainautor from 'https://cdn.jsdelivr.net/npm/@kninnug/constrainautor
 
 
 // ---------------------------------------------------------------- boundary pieces
-// A piece is { line: [x0, y0, x1, y1] } or { arc: [cx, cy, r, a0, a1] } (counter-clockwise).
+// A piece is { line: [x0, y0, x1, y1] } or { arc: [cx, cy, r, a0, a1] } (a1 < a0: clockwise).
 // A loop is a closed chain of pieces, each starting where the previous one ends.
 
 const pieceLength = (p) => (p.line
   ? Math.hypot(p.line[2] - p.line[0], p.line[3] - p.line[1])
-  : p.arc[2] * (p.arc[4] - p.arc[3]));
+  : p.arc[2] * Math.abs(p.arc[4] - p.arc[3]));
 
 function pieceAt(p, t) {
   if (p.line) {
@@ -87,7 +87,7 @@ function discretizeLoop(pieces, h, cf, G) {
   const info = pieces.map((p) => {
     const len = pieceLength(p);
     if (p.arc && len > 1e-9) {
-      const n = arcCount(len, p.arc[4] - p.arc[3], h, cf);
+      const n = arcCount(len, Math.abs(p.arc[4] - p.arc[3]), h, cf);
       return { len, n, s: len / n };
     }
     return { len };
@@ -317,18 +317,26 @@ export function meshRegion(loops, { h, cf = 0.4, growth = 1.5, relax = 8 } = {})
 
   // 4. constrained Delaunay triangulation
   const n = nb + I.length / 2;
-  const P = new Float64Array(2 * n);
+  // Four far-away helper points after the mesh points: with them the boundary is no longer
+  // the convex hull, which keeps long runs of collinear boundary points well-behaved.
+  // Triangles that touch them lie outside the region and are dropped.
+  const P = new Float64Array(2 * (n + 4));
   B.forEach(([x, y], i) => { P[2 * i] = x; P[2 * i + 1] = y; });
   P.set(I, 2 * nb);
+  const pad = Math.max(R.maxX - R.minX, R.maxY - R.minY, h);
+  P.set([R.minX - pad, R.minY - pad, R.maxX + pad, R.minY - pad, R.maxX + pad, R.maxY + pad, R.minX - pad, R.maxY + pad], 2 * n);
   let del, keep;
   const triangulate = () => {
     del = new Delaunator(P);
     new Constrainautor(del, edges);
     const T = del.triangles;
     keep = new Uint8Array(T.length / 3);
+    const tiny = 1e-9 * hmin * hmin;
     for (let t = 0; t < keep.length; t++) {
       const a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
-      keep[t] = R.inside((P[2 * a] + P[2 * b] + P[2 * c]) / 3, (P[2 * a + 1] + P[2 * b + 1] + P[2 * c + 1]) / 3) ? 1 : 0;
+      // zero-area triangles appear between collinear boundary points on sloped edges: drop them
+      const area = (P[2 * b] - P[2 * a]) * (P[2 * c + 1] - P[2 * a + 1]) - (P[2 * c] - P[2 * a]) * (P[2 * b + 1] - P[2 * a + 1]);
+      keep[t] = a < n && b < n && c < n && Math.abs(area) > tiny && R.inside((P[2 * a] + P[2 * b] + P[2 * c]) / 3, (P[2 * a + 1] + P[2 * b + 1] + P[2 * c + 1]) / 3) ? 1 : 0;
     }
   };
   triangulate();
@@ -398,5 +406,5 @@ export function meshRegion(loops, { h, cf = 0.4, growth = 1.5, relax = 8 } = {})
     if (q < qmin) qmin = q;
   }
   const nt = tris.length / 3;
-  return { pts: P, tris, nb, ni: n - nb, qmin, qavg: nt ? qsum / nt : 0, iters };
+  return { pts: P.slice(0, 2 * n), tris, nb, ni: n - nb, qmin, qavg: nt ? qsum / nt : 0, iters };
 }
