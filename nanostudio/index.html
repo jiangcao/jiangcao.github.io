@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NanoStudio — Nanoscale Transistor Builder</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M6 23h20v3H6z' fill='%23bfdbfe'/%3E%3Cpath d='M13 9h6v14h-6z' fill='%23fff'/%3E%3Cpath d='M9 6h14v12h-3V9h-8v9H9z' fill='%23fbbf24'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="css/app.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <header class="titlebar">
+      <div class="brand">
+        <span class="logo" id="logo"></span>
+        <span class="brand-name">NanoStudio</span>
+      </div>
+      <div class="qat" id="qat"></div>
+      <div class="doc-title" id="doc-title"></div>
+      <div class="title-right"><span class="pill">Nanoscale transistor lab</span></div>
+    </header>
+
+    <nav class="ribbon-tabs" id="ribbon-tabs"></nav>
+    <section class="ribbon" id="ribbon"></section>
+
+    <main class="workspace" id="workspace">
+      <aside class="panel" id="builder-panel">
+        <div class="panel-header">
+          <span class="panel-title">Model Builder</span>
+          <div class="panel-tools" id="builder-tools"></div>
+        </div>
+        <div class="panel-body tree" id="tree"></div>
+      </aside>
+      <div class="splitter" data-var="--w-builder" data-min="170" data-max="480"></div>
+
+      <aside class="panel" id="settings-panel">
+        <div class="panel-header">
+          <span class="panel-title">Settings</span>
+          <span class="panel-sub" id="settings-sub"></span>
+        </div>
+        <div class="panel-body" id="settings"></div>
+      </aside>
+      <div class="splitter" data-var="--w-settings" data-min="240" data-max="560"></div>
+
+      <section class="center" id="center">
+        <div class="panel graphics-panel">
+          <div class="panel-header">
+            <span class="panel-title">Graphics</span>
+            <div class="gfx-toolbar" id="gfx-toolbar"></div>
+          </div>
+          <div class="viewport" id="viewport"></div>
+        </div>
+        <div class="hsplitter" id="hsplitter"></div>
+        <div class="panel messages-panel">
+          <div class="panel-header">
+            <span class="panel-title">Messages</span>
+            <div class="panel-tools" id="messages-tools"></div>
+          </div>
+          <div class="panel-body messages" id="messages"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="statusbar" id="statusbar"></footer>
+  </div>
+
+  <input type="file" id="file-input" accept=".json,application/json" hidden />
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

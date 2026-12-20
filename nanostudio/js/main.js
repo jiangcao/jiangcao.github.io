@@ -1,0 +1,379 @@
+// NanoStudio entry point: creates the store, the Graphics window and the UI, and wires the actions.
+import { $, h, download, fmtInt, fmtNum, timeStamp, round } from './util.js';
+import { Store } from './store.js';
+import { Viewport } from './viewport.js';
+import { meshModel, SIZE_PRESETS } from './mesher.js';
+import { MATERIALS, MATERIAL_MAP, CATEGORY_LABEL } from './materials.js';
+import { TEMPLATES } from './templates.js';
+import { PART_TYPES } from './geometry.js';
+import { ICONS, matIcon } from './ui/icons.js';
+import { Ribbon, renderToolbar } from './ui/ribbon.js';
+import { Tree } from './ui/tree.js';
+import { Settings } from './ui/settings.js';
+import { Overlays } from './ui/overlays.js';
+import { showMenu, closeMenu } from './ui/menu.js';
+
+const store = new Store();
+let viewport = null;
+let overlays = null;
+let ribbon = null;
+let tree = null;
+
+// ---------------------------------------------------------------- actions
+
+function assignToSelection(matId) {
+  const m = MATERIAL_MAP[matId];
+  if (store.selectedId) store.assignMaterial(store.selectedId, matId);
+  else {
+    store.log(`Select a solid in the Graphics window first, then click ${m.formula} to assign it. Showing its properties instead.`, 'warn');
+    store.setTreeNode('mat:' + matId);
+  }
+}
+
+async function buildMesh() {
+  overlays.setBusy('Building mesh…');
+  await new Promise((r) => setTimeout(r, 40));
+  try {
+    const mesh = meshModel(store.model);
+    store.setMesh(mesh);
+    const st = mesh.stats;
+    store.log(
+      `Mesh built: ${fmtInt(st.tets)} tetrahedra and ${fmtInt(st.vertices)} vertices in ${st.domains} domains `
+      + `(max. element size ${fmtNum(mesh.h)} nm, min. quality ${st.qmin.toFixed(2)}, ${st.time.toFixed(0)} ms).`, 'ok');
+    store.setTreeNode('mesh');
+  } catch (err) {
+    store.log(err.message, 'error');
+  } finally {
+    overlays.setBusy(null);
+  }
+}
+
+function clearMesh() {
+  if (!store.mesh) return;
+  store.setMesh(null);
+  store.log('Mesh cleared.');
+}
+
+function saveFile() {
+  const blob = new Blob([JSON.stringify(store.model, null, 2)], { type: 'application/json' });
+  download(`${store.model.name}.nano.json`, blob);
+  store.log(`Saved model as ${store.model.name}.nano.json.`, 'ok');
+}
+
+function openFile() {
+  const input = $('#file-input');
+  input.value = '';
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    try {
+      const ok = store.openModel(JSON.parse(await file.text()));
+      if (ok) store.log(`Opened ${file.name} (${store.parts.length} domains).`, 'ok');
+      else store.log(`${file.name} is not a NanoStudio model file.`, 'error');
+    } catch {
+      store.log(`${file.name} could not be read as JSON.`, 'error');
+    }
+  };
+  input.click();
+}
+
+function screenshot() {
+  download(`${store.model.name}.png`, viewport.screenshot());
+  store.log('Saved a screenshot of the Graphics window.', 'ok');
+}
+
+function toggleClip() {
+  const c = store.view.clip;
+  if (c.enabled) store.setView({ clip: { ...c, enabled: false } });
+  else store.setView({ clip: { ...c, enabled: true } });
+}
+
+function contextMenu(at, id) {
+  const p = store.part(id);
+  if (!p) return;
+  showMenu(at, [
+    { header: p.name },
+    { label: 'Zoom to', icon: ICONS.target, run: () => viewport.focusPart(id) },
+    { label: 'Rename', icon: ICONS.model, run: () => tree.startRename('part:' + id) },
+    { label: 'Duplicate', icon: ICONS.duplicate, hint: 'Ctrl D', run: () => store.duplicatePart(id) },
+    { label: p.visible ? 'Hide' : 'Show', icon: p.visible ? ICONS.eyeOff : ICONS.eye, run: () => store.setVisible(id, !p.visible) },
+    '-',
+    { header: 'Material' },
+    ...['Si', 'SiO2', 'HfO2', 'Si3N4', 'TiN', 'W'].map((mid) => ({
+      label: `${MATERIAL_MAP[mid].formula} — ${MATERIAL_MAP[mid].name}`, icon: matIcon(MATERIAL_MAP[mid].color),
+      hint: p.material === mid ? '✓' : '', run: () => store.assignMaterial(id, mid),
+    })),
+    { label: 'More materials…', icon: ICONS.materials, run: () => { store.selectedId = id; store.setTreeNode('materials'); } },
+    '-',
+    { label: 'Delete', icon: ICONS.trash, hint: 'Del', run: () => store.deletePart(id) },
+  ]);
+}
+
+const hasSel = () => !!store.selectedId;
+const toggle = (key) => () => store.setView({ [key]: !store.view[key] });
+
+const defs = {
+  // model
+  new: {
+    label: 'New', icon: 'newDoc', title: 'Start a new model from a template',
+    menu: () => [{ header: 'New model from template' }, ...Object.entries(TEMPLATES).map(([key, t]) => ({
+      label: t.label, icon: ICONS[{ planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa' }[key]], run: () => store.loadTemplate(key),
+    }))],
+  },
+  open: { label: 'Open', icon: 'open', title: 'Open a model file', run: openFile },
+  save: { label: 'Save', icon: 'save', title: 'Save the model to a file (Ctrl/⌘ S)', run: saveFile },
+  undo: { label: 'Undo', icon: 'undo', title: 'Undo (Ctrl/⌘ Z)', run: () => store.undo(), enabled: () => store.undoStack.length > 0 },
+  redo: { label: 'Redo', icon: 'redo', title: 'Redo (Ctrl/⌘ Shift Z)', run: () => store.redo(), enabled: () => store.redoStack.length > 0 },
+
+  // geometry
+  tplPlanar: { label: 'Planar MOSFET', icon: 'tplPlanar', title: TEMPLATES.planar.description, run: () => store.loadTemplate('planar') },
+  tplFinfet: { label: 'FinFET', icon: 'tplFinfet', title: TEMPLATES.finfet.description, run: () => store.loadTemplate('finfet') },
+  tplGaa: { label: 'Nanowire GAA', icon: 'tplGaa', title: TEMPLATES.gaa.description, run: () => store.loadTemplate('gaa') },
+  ...Object.fromEntries(Object.entries(PART_TYPES).map(([type, def]) => [
+    'add:' + type, { label: def.label, icon: type, title: `Add a ${def.label.toLowerCase()} — ${def.hint}`, run: () => store.addPart(type) },
+  ])),
+  duplicate: { label: 'Duplicate', icon: 'duplicate', title: 'Duplicate the selected object (Ctrl/⌘ D)', run: () => store.duplicatePart(store.selectedId), enabled: hasSel },
+  delete: { label: 'Delete', icon: 'trash', title: 'Delete the selected object (Del)', run: () => store.deletePart(store.selectedId), enabled: hasSel },
+  move: {
+    label: 'Move', icon: 'move', title: 'Drag the selected object along x, y, z (0.5 nm steps)',
+    run: () => {
+      const on = !store.view.moveTool;
+      store.setView({ moveTool: on });
+      if (on && !store.selectedId) store.log('Move tool is on: click a solid, then drag the arrows.', 'info');
+    },
+    active: () => store.view.moveTool,
+  },
+  showGeometry: { label: 'Geometry', icon: 'geometry', title: 'Plot the geometry', run: () => store.setTreeNode('geom'), active: () => store.view.mode === 'geometry' },
+
+  // materials
+  materialsMenu: {
+    label: 'Materials', icon: 'materials', title: 'Assign a material to the selected object',
+    menu: () => Object.entries(CATEGORY_LABEL).flatMap(([cat, label]) => [
+      { header: label },
+      ...MATERIALS.filter((m) => m.category === cat).map((m) => ({
+        label: `${m.formula} — ${m.name}`, icon: matIcon(m.color), run: () => assignToSelection(m.id),
+      })),
+    ]),
+  },
+  ...Object.fromEntries(MATERIALS.map((m) => [
+    'mat:' + m.id, {
+      label: m.formula, icon: () => matIcon(m.color), title: `${m.name} — ${m.about}`,
+      run: () => assignToSelection(m.id), active: () => store.selected?.material === m.id,
+    },
+  ])),
+  library: { label: 'Library', icon: 'materials', title: 'Browse the material library', run: () => store.setTreeNode('materials') },
+
+  // mesh
+  buildMesh: { label: 'Build Mesh', icon: 'buildMesh', title: 'Mesh all domains with tetrahedra', run: buildMesh },
+  clearMesh: { label: 'Clear Mesh', icon: 'clearMesh', title: 'Remove the mesh', run: clearMesh, enabled: () => !!store.mesh },
+  showMesh: { label: 'Mesh Plot', icon: 'mesh', title: 'Plot the mesh', run: () => store.setTreeNode('mesh'), active: () => store.view.mode === 'mesh' },
+  meshQuality: {
+    label: 'Quality', icon: 'quality', title: 'Color elements by quality',
+    run: () => store.setView({ meshColor: store.view.meshColor === 'quality' ? 'domain' : 'quality' }),
+    active: () => store.view.meshColor === 'quality', enabled: () => !!store.mesh,
+  },
+  meshSize: {
+    type: 'select', label: 'Element size', title: 'Predefined element size',
+    options: SIZE_PRESETS.map((p) => ({ value: p.key, label: p.label })),
+    value: () => store.model.mesh.preset,
+    onChange: (preset) => store.setMeshSettings({ preset, custom: false }),
+  },
+
+  // view
+  zoomExtents: { label: 'Zoom Extents', icon: 'zoomExtents', title: 'Fit the device in the window (F)', run: () => viewport.zoomExtents() },
+  viewIso: { label: 'Isometric', icon: 'viewIso', title: 'Default 3-D view', run: () => viewport.setViewDir('iso') },
+  viewFront: { label: 'Front (xz)', icon: 'viewFront', title: 'Look along y: channel cross-section', run: () => viewport.setViewDir('front') },
+  viewTop: { label: 'Top (xy)', icon: 'viewTop', title: 'Look down along z: layout view', run: () => viewport.setViewDir('top') },
+  viewSide: { label: 'Side (yz)', icon: 'viewSide', title: 'Look along x: through the gate', run: () => viewport.setViewDir('side') },
+  perspective: { label: 'Perspective', icon: 'perspective', title: 'Perspective / orthographic projection', run: toggle('perspective'), active: () => store.view.perspective },
+  edges: { label: 'Edges', icon: 'edges', title: 'Show object edges', run: toggle('edges'), active: () => store.view.edges },
+  wireframe: { label: 'Wireframe', icon: 'wireframe', title: 'Wireframe rendering (W)', run: toggle('wireframe'), active: () => store.view.wireframe },
+  transparency: { label: 'Transparency', icon: 'transparency', title: 'See through the solids (T)', run: toggle('transparent'), active: () => store.view.transparent },
+  grid: { label: 'Grid', icon: 'grid', title: 'Show the base grid', run: toggle('grid'), active: () => store.view.grid },
+  clip: { label: 'Clip', icon: 'clip', title: 'Cut the device open with a clip plane (C)', run: toggleClip, active: () => store.view.clip.enabled },
+  screenshot: { label: 'Image', icon: 'camera', title: 'Save a PNG image of the Graphics window', run: screenshot },
+  colorBy: {
+    type: 'select', label: 'Color by', title: 'How domains are colored',
+    options: [{ value: 'material', label: 'Material' }, { value: 'doping', label: 'Doping' }, { value: 'domain', label: 'Domain' }],
+    value: () => store.view.colorBy,
+    onChange: (colorBy) => store.setView({ colorBy }),
+  },
+};
+
+const byCat = (cat) => MATERIALS.filter((m) => m.category === cat).map((m) => 'mat:' + m.id);
+
+const tabs = [
+  {
+    id: 'home', label: 'Home', groups: [
+      { label: 'Model', items: ['new', ['open', 'save']] },
+      { label: 'Geometry', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap'] },
+      { label: 'Edit', items: [['duplicate', 'delete', 'move'], ['undo', 'redo']] },
+      { label: 'Materials', items: ['materialsMenu'] },
+      { label: 'Mesh', items: ['buildMesh', ['meshSize', 'clearMesh']] },
+      { label: 'View', items: ['zoomExtents', ['transparency', 'clip'], ['colorBy']] },
+    ],
+  },
+  {
+    id: 'geometry', label: 'Geometry', groups: [
+      { label: 'Device Templates', items: ['tplPlanar', 'tplFinfet', 'tplGaa'] },
+      { label: 'Primitives', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap'] },
+      { label: 'Operations', items: ['move', 'duplicate', 'delete'] },
+      { label: 'Plot', items: ['showGeometry'] },
+    ],
+  },
+  {
+    id: 'materials', label: 'Materials', groups: [
+      { label: 'Semiconductors', items: byCat('semiconductor') },
+      { label: 'Dielectrics', items: byCat('dielectric') },
+      { label: 'Conductors', items: byCat('conductor') },
+      { label: 'Other', items: [...byCat('gas'), 'library'] },
+      { label: 'Display', items: [['colorBy']] },
+    ],
+  },
+  {
+    id: 'mesh', label: 'Mesh', groups: [
+      { label: 'Build', items: ['buildMesh', 'clearMesh'] },
+      { label: 'Size', items: [['meshSize']] },
+      { label: 'Plot', items: ['showMesh', 'meshQuality', 'clip'] },
+    ],
+  },
+  {
+    id: 'view', label: 'View', groups: [
+      { label: 'Camera', items: ['zoomExtents', ['viewIso', 'viewFront'], ['viewTop', 'viewSide'], 'perspective'] },
+      { label: 'Display', items: [['edges', 'wireframe', 'transparency'], ['grid', 'colorBy']] },
+      { label: 'Section', items: ['clip'] },
+      { label: 'Export', items: ['screenshot'] },
+    ],
+  },
+];
+
+// ---------------------------------------------------------------- UI assembly
+
+const actions = {
+  buildMesh, clearMesh, contextMenu,
+  focusPart: (id) => viewport.focusPart(id),
+};
+
+$('#logo').innerHTML = ICONS.logo;
+overlays = new Overlays($('#viewport'), store, actions);
+viewport = new Viewport($('#viewport'), store, overlays);
+viewport.onContext = (e, id) => contextMenu({ x: e.clientX, y: e.clientY }, id);
+ribbon = new Ribbon($('#ribbon-tabs'), $('#ribbon'), store, defs, tabs);
+tree = new Tree($('#tree'), store, actions);
+new Settings($('#settings'), $('#settings-sub'), store, actions);
+
+renderToolbar($('#qat'), ['save', 'undo', 'redo'], defs, store, 'qbtn');
+renderToolbar($('#gfx-toolbar'),
+  ['zoomExtents', 'viewIso', 'viewFront', 'viewTop', 'viewSide', '|', 'perspective', 'edges', 'wireframe', 'transparency', 'grid', '|', 'clip', 'move', '|', 'colorBy', '|', 'screenshot'],
+  defs, store);
+
+// Model Builder tools
+$('#builder-tools').append(
+  h('button', { class: 'tbtn', type: 'button', title: 'Expand all', html: ICONS.expand, onclick: () => tree.setAll(false) }),
+  h('button', { class: 'tbtn', type: 'button', title: 'Collapse all', html: ICONS.collapse, onclick: () => tree.setAll(true) }),
+  h('button', { class: 'tbtn', type: 'button', title: 'Show all objects', html: ICONS.eye, onclick: () => store.showAll() }));
+
+// Follow the workflow: show the matching ribbon tab when a tree branch is selected.
+store.on('tree', () => {
+  const n = store.treeNode;
+  if (n === 'mesh' || n.startsWith('mesh-')) ribbon.show('mesh');
+  else if (n === 'materials' || n.startsWith('mat:')) ribbon.show('materials');
+});
+
+// ---------------------------------------------------------------- messages, title, status bar
+
+const msgEl = $('#messages');
+function addMessage(m) {
+  msgEl.append(h('div', { class: `msg ${m.level}` }, h('time', null, timeStamp(m.time)), h('span', null, m.text)));
+  msgEl.scrollTop = msgEl.scrollHeight;
+}
+store.on('log', addMessage);
+$('#messages-tools').append(h('button', {
+  class: 'tbtn', type: 'button', title: 'Clear messages', html: ICONS.broom,
+  onclick: () => { store.messages.length = 0; msgEl.replaceChildren(); },
+}));
+
+const statusEl = $('#statusbar');
+let hoverInfo = null;
+function renderStatus() {
+  const sel = store.selected;
+  const m = sel && MATERIAL_MAP[sel.material];
+  $('#doc-title').replaceChildren(h('b', null, `${store.model.name}.nano`), ' — NanoStudio');
+  statusEl.replaceChildren(
+    h('span', null, sel ? `Selected: ${sel.name}${m ? ` (${m.formula})` : ''}` : 'Click a solid to select it'),
+    h('span', { class: 'sb-coords' }, hoverInfo
+      ? `x ${round(hoverInfo.point.x, 1)}   y ${round(hoverInfo.point.y, 1)}   z ${round(hoverInfo.point.z, 1)} nm` : ''),
+    h('div', { class: 'sb-right' },
+      h('span', null, `${store.parts.length} domains`),
+      h('span', null, store.mesh ? `Mesh: ${fmtInt(store.mesh.stats.tets)} elements` : 'Mesh: not built'),
+      h('span', null, store.view.perspective ? 'Perspective' : 'Orthographic'),
+      h('span', null, 'Unit: nm')));
+}
+for (const evt of ['model', 'selection', 'mesh', 'view']) store.on(evt, renderStatus);
+store.on('hover', (info) => { hoverInfo = info; renderStatus(); });
+renderStatus();
+
+// ---------------------------------------------------------------- splitters
+
+for (const sp of document.querySelectorAll('.splitter')) {
+  sp.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sp.setPointerCapture(e.pointerId);
+    const panel = sp.previousElementSibling;
+    const start = panel.getBoundingClientRect().width;
+    const x0 = e.clientX;
+    const move = (ev) => {
+      const w = Math.min(+sp.dataset.max, Math.max(+sp.dataset.min, start + ev.clientX - x0));
+      $('#workspace').style.setProperty(sp.dataset.var, w + 'px');
+    };
+    const up = () => { sp.removeEventListener('pointermove', move); sp.removeEventListener('pointerup', up); };
+    sp.addEventListener('pointermove', move);
+    sp.addEventListener('pointerup', up);
+  });
+}
+{
+  const sp = $('#hsplitter');
+  sp.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sp.setPointerCapture(e.pointerId);
+    const start = sp.nextElementSibling.getBoundingClientRect().height;
+    const y0 = e.clientY;
+    const move = (ev) => {
+      const hgt = Math.min(420, Math.max(60, start - (ev.clientY - y0)));
+      $('#center').style.setProperty('--h-messages', hgt + 'px');
+    };
+    const up = () => { sp.removeEventListener('pointermove', move); sp.removeEventListener('pointerup', up); };
+    sp.addEventListener('pointermove', move);
+    sp.addEventListener('pointerup', up);
+  });
+}
+
+// ---------------------------------------------------------------- keyboard
+
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if (t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'SELECT', 'TEXTAREA'].includes(t.tagName))) return;
+  const mod = e.metaKey || e.ctrlKey;
+  const k = e.key.toLowerCase();
+  let handled = true;
+  if (mod && k === 'z') (e.shiftKey ? store.redo() : store.undo());
+  else if (mod && k === 'y') store.redo();
+  else if (mod && k === 's') saveFile();
+  else if (mod && k === 'd') { if (store.selectedId) store.duplicatePart(store.selectedId); }
+  else if (mod) handled = false;
+  else if (k === 'delete' || k === 'backspace') { if (store.selectedId) store.deletePart(store.selectedId); }
+  else if (k === 'escape') { closeMenu(); store.select(null); }
+  else if (k === 'f') viewport.zoomExtents();
+  else if (k === 't') defs.transparency.run();
+  else if (k === 'w') defs.wireframe.run();
+  else if (k === 'c') toggleClip();
+  else if (k === 'm') defs.move.run();
+  else handled = false;
+  if (handled) e.preventDefault();
+});
+
+// ---------------------------------------------------------------- welcome
+
+const tpl = TEMPLATES[store.model.template];
+store.log(`NanoStudio ready. Loaded “${store.model.name}” with ${store.parts.length} domains${tpl ? ` (${tpl.label})` : ''}.`);
+store.log('Left-drag rotates, right-drag pans, the wheel zooms. Click a solid to select it and set its material.');

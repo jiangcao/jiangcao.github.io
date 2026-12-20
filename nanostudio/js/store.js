@@ -1,0 +1,301 @@
+// Application state: the device model, selection, view options, mesh and undo history.
+import { makeModel, TEMPLATES } from './templates.js';
+import { PART_TYPES, modelBox, halfExtents, validateParams } from './geometry.js';
+import { MATERIAL_MAP, isSemiconductor } from './materials.js';
+import { round } from './util.js';
+
+const LS_KEY = 'nanostudio.model.v1';
+
+function normalizeModel(m) {
+  if (!m || !Array.isArray(m.parts)) return null;
+  const parts = [];
+  for (const p of m.parts) {
+    if (!p || !PART_TYPES[p.type] || typeof p.params !== 'object') return null;
+    const params = { ...PART_TYPES[p.type].defaults, cx: 0, cy: 0, cz: 0, ...p.params };
+    if (validateParams(p.type, params)) return null;
+    parts.push({
+      id: String(p.id || `p${parts.length + 1}`),
+      name: String(p.name || PART_TYPES[p.type].label),
+      type: p.type,
+      params,
+      material: MATERIAL_MAP[p.material] ? p.material : 'Si',
+      doping: p.doping && ['n', 'p', 'i'].includes(p.doping.type) && p.doping.conc > 0
+        ? { type: p.doping.type, conc: +p.doping.conc } : null,
+      visible: p.visible !== false,
+    });
+  }
+  const ids = new Set(parts.map((p) => p.id));
+  if (ids.size !== parts.length) parts.forEach((p, i) => { p.id = 'p' + (i + 1); });
+  const maxId = Math.max(0, ...parts.map((p) => parseInt(p.id.replace(/\D/g, ''), 10) || 0));
+  return {
+    version: 1,
+    name: String(m.name || 'Device').replace(/[^\w\- ]/g, '').slice(0, 60) || 'Device',
+    template: m.template || null,
+    unit: 'nm',
+    parts,
+    mesh: {
+      preset: typeof m.mesh?.preset === 'string' ? m.mesh.preset : 'normal',
+      custom: !!m.mesh?.custom,
+      hmax: m.mesh?.hmax > 0 ? +m.mesh.hmax : 4,
+    },
+    nextId: Math.max(maxId, parts.length, m.nextId | 0),
+  };
+}
+
+export class Store {
+  constructor() {
+    this.handlers = {};
+    this.model = this.loadLocal() || makeModel('finfet');
+    this.selectedId = null;
+    this.treeNode = 'geom';
+    this.highlight = new Set(); // domains highlighted because a material node is selected
+    this.mesh = null;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.messages = [];
+    this.view = {
+      mode: 'geometry', // 'geometry' | 'mesh'
+      colorBy: 'material', // 'material' | 'doping' | 'domain'
+      meshColor: 'domain', // 'domain' | 'quality'
+      transparent: false,
+      wireframe: false,
+      edges: true,
+      grid: true,
+      perspective: true,
+      moveTool: false,
+      clip: { enabled: false, axis: 'x', pos: 0, flip: false },
+    };
+  }
+
+  // ------------------------------------------------------------ events
+  on(evt, fn) { (this.handlers[evt] ||= []).push(fn); }
+  emit(evt, data) { (this.handlers[evt] || []).forEach((fn) => fn(data)); }
+
+  log(text, level = 'info') {
+    const m = { time: new Date(), text, level };
+    this.messages.push(m);
+    this.emit('log', m);
+  }
+
+  // ------------------------------------------------------------ lookups
+  get parts() { return this.model.parts; }
+  part(id) { return this.model.parts.find((p) => p.id === id) || null; }
+  indexOf(id) { return this.model.parts.findIndex((p) => p.id === id); }
+  get selected() { return this.selectedId ? this.part(this.selectedId) : null; }
+
+  // ------------------------------------------------------------ persistence
+  loadLocal() {
+    try {
+      const s = localStorage.getItem(LS_KEY);
+      return s ? normalizeModel(JSON.parse(s)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  saveLocal() {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(this.model)); } catch { /* storage unavailable */ }
+  }
+
+  // ------------------------------------------------------------ history
+  commit(label, fn, { geometry = true } = {}) {
+    this.undoStack.push({ label, state: JSON.stringify(this.model) });
+    if (this.undoStack.length > 200) this.undoStack.shift();
+    this.redoStack.length = 0;
+    fn(this.model);
+    this.changed(geometry);
+  }
+
+  changed(geometry) {
+    if (geometry && this.mesh) {
+      this.mesh = null;
+      this.log('Geometry changed — the mesh was cleared. Build the mesh again to update it.', 'warn');
+      this.emit('mesh');
+    }
+    if (this.selectedId && !this.part(this.selectedId)) this.selectedId = null;
+    if (this.treeNode.startsWith('part:') && !this.part(this.treeNode.slice(5))) this.treeNode = 'geom';
+    if (this.treeNode.startsWith('mat:')) this.setHighlightFor(this.treeNode.slice(4));
+    this.saveLocal();
+    this.emit('model', { geometry });
+    this.emit('selection');
+  }
+
+  undo() {
+    const e = this.undoStack.pop();
+    if (!e) return;
+    this.redoStack.push({ label: e.label, state: JSON.stringify(this.model) });
+    this.model = JSON.parse(e.state);
+    this.changed(true);
+    this.log(`Undo: ${e.label}`);
+  }
+
+  redo() {
+    const e = this.redoStack.pop();
+    if (!e) return;
+    this.undoStack.push({ label: e.label, state: JSON.stringify(this.model) });
+    this.model = JSON.parse(e.state);
+    this.changed(true);
+    this.log(`Redo: ${e.label}`);
+  }
+
+  // ------------------------------------------------------------ selection / navigation
+  setHighlightFor(matId) {
+    this.highlight.clear();
+    for (const p of this.parts) if (p.material === matId) this.highlight.add(p.id);
+  }
+
+  /** Select a domain (from the Graphics window). Keeps the current plot mode. */
+  select(id) {
+    if (id === this.selectedId && !this.highlight.size) return;
+    this.selectedId = id;
+    this.highlight.clear();
+    if (id) this.treeNode = 'part:' + id;
+    else if (this.treeNode.startsWith('part:')) this.treeNode = 'geom';
+    this.emit('tree');
+    this.emit('selection');
+  }
+
+  /** Select a node of the Model Builder tree. */
+  setTreeNode(node) {
+    this.treeNode = node;
+    this.highlight.clear();
+    if (node.startsWith('part:')) this.selectedId = node.slice(5);
+    else if (node.startsWith('mat:')) {
+      this.selectedId = null;
+      this.setHighlightFor(node.slice(4));
+    }
+    const mode = node === 'mesh' || node.startsWith('mesh-') ? 'mesh' : 'geometry';
+    if (mode !== this.view.mode) this.setView({ mode });
+    this.emit('tree');
+    this.emit('selection');
+  }
+
+  setView(patch) {
+    Object.assign(this.view, patch);
+    this.emit('view', patch);
+  }
+
+  // ------------------------------------------------------------ editing
+  addPart(type) {
+    const def = PART_TYPES[type];
+    const box = modelBox(this.parts);
+    const params = { ...def.defaults, cx: 0, cy: 0, cz: 0 };
+    const he = halfExtents({ type, params });
+    params.cx = round((box.min[0] + box.max[0]) / 2, 1);
+    params.cy = round((box.min[1] + box.max[1]) / 2, 1);
+    params.cz = round(box.max[2] + he[2] + 5, 1);
+    let n = 1;
+    while (this.parts.some((p) => p.name === `${def.label} ${n}`)) n++;
+    const part = {
+      id: null, name: `${def.label} ${n}`, type, params,
+      material: type === 'block' ? 'SiO2' : type === 'cylinder' ? 'Si' : 'TiN',
+      doping: type === 'cylinder' ? { type: 'p', conc: 1e15 } : null,
+      visible: true,
+    };
+    this.commit(`Add ${part.name}`, (m) => {
+      part.id = 'p' + (++m.nextId);
+      m.parts.push(part);
+    });
+    this.log(`Added ${def.label.toLowerCase()} “${part.name}” above the device. Edit its size, position and material in Settings.`);
+    this.setTreeNode('part:' + part.id);
+    return part;
+  }
+
+  /** patch: { name?, material?, doping?, visible?, params?: {...} } */
+  updatePart(id, patch, label) {
+    const p = this.part(id);
+    if (!p) return false;
+    if (patch.params) {
+      const err = validateParams(p.type, { ...p.params, ...patch.params });
+      if (err) {
+        this.log(`${p.name}: ${err}`, 'error');
+        this.emit('model', { geometry: false });
+        return false;
+      }
+    }
+    this.commit(label || `Edit ${p.name}`, (m) => {
+      const q = m.parts.find((x) => x.id === id);
+      const { params, ...rest } = patch;
+      Object.assign(q, rest);
+      if (params) Object.assign(q.params, params);
+    }, { geometry: !!patch.params });
+    return true;
+  }
+
+  assignMaterial(id, matId) {
+    const p = this.part(id);
+    const m = MATERIAL_MAP[matId];
+    if (!p || !m || p.material === matId) return;
+    const patch = { material: matId };
+    if (isSemiconductor(matId) && !p.doping) patch.doping = { type: 'i', conc: 1e15 };
+    this.updatePart(id, patch, `Assign ${m.formula} to ${p.name}`);
+    this.log(`Material of “${p.name}” set to ${m.name} (${m.formula}).`);
+  }
+
+  deletePart(id) {
+    const p = this.part(id);
+    if (!p) return;
+    this.commit(`Delete ${p.name}`, (m) => { m.parts = m.parts.filter((x) => x.id !== id); });
+    this.log(`Deleted “${p.name}”.`);
+    this.emit('tree');
+  }
+
+  duplicatePart(id) {
+    const p = this.part(id);
+    if (!p) return;
+    const copy = JSON.parse(JSON.stringify(p));
+    copy.name = `${p.name} copy`;
+    copy.params.cy = round(p.params.cy + 2 * halfExtents(p)[1] + 4, 2);
+    this.commit(`Duplicate ${p.name}`, (m) => {
+      copy.id = 'p' + (++m.nextId);
+      m.parts.push(copy);
+    });
+    this.log(`Duplicated “${p.name}”. The copy is offset along y.`);
+    this.setTreeNode('part:' + copy.id);
+  }
+
+  setVisible(id, visible) {
+    this.updatePart(id, { visible }, visible ? 'Show object' : 'Hide object');
+  }
+
+  showAll() {
+    if (this.parts.every((p) => p.visible)) return;
+    this.commit('Show all', (m) => m.parts.forEach((p) => { p.visible = true; }), { geometry: false });
+  }
+
+  rename(name) {
+    const clean = String(name).replace(/[^\w\- ]/g, '').trim().slice(0, 60);
+    if (!clean || clean === this.model.name) return;
+    this.commit('Rename model', (m) => { m.name = clean; }, { geometry: false });
+  }
+
+  loadTemplate(key) {
+    const t = TEMPLATES[key];
+    if (!t) return;
+    this.commit(`Load ${t.label}`, () => { this.model = makeModel(key); });
+    this.selectedId = null;
+    this.setTreeNode('geom');
+    this.log(`Loaded template “${t.label}” (${this.parts.length} domains). ${t.description}`);
+    this.emit('fit');
+  }
+
+  /** Replace the model with one read from a file. Returns false if the file is not a model. */
+  openModel(obj) {
+    const m = normalizeModel(obj);
+    if (!m) return false;
+    this.commit('Open file', () => { this.model = m; });
+    this.selectedId = null;
+    this.setTreeNode('geom');
+    this.emit('fit');
+    return true;
+  }
+
+  setMeshSettings(patch) {
+    this.commit('Change mesh size', (m) => Object.assign(m.mesh, patch), { geometry: false });
+  }
+
+  setMesh(mesh) {
+    this.mesh = mesh;
+    this.emit('mesh');
+  }
+}

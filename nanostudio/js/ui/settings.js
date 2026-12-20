@@ -1,0 +1,506 @@
+// Settings window: shows the properties of the node selected in the Model Builder.
+import { h, fmtNum, fmtInt, fmtSci, fmtInput, parseNum, round, clamp } from '../util.js';
+import { ICONS, matIcon } from './icons.js';
+import { MATERIALS, MATERIAL_MAP, PROPS, CATEGORY_LABEL, isSemiconductor } from '../materials.js';
+import { PART_TYPES, partBox, partVolume, modelBox, boxDiagonal, crossSection } from '../geometry.js';
+import { TEMPLATES } from '../templates.js';
+import { SIZE_PRESETS, elementSize, sweepLayers } from '../mesher.js';
+import { displayColor, dopingColor, qualityColor } from '../colors.js';
+
+const DOPING_LABEL = { n: 'n-type (donors)', p: 'p-type (acceptors)', i: 'Intrinsic' };
+
+export class Settings {
+  constructor(el, subEl, store, actions) {
+    this.el = el;
+    this.subEl = subEl;
+    this.store = store;
+    this.actions = actions;
+    this.closed = new Set();
+    this.pending = false;
+    const rr = () => this.schedule();
+    for (const evt of ['model', 'tree', 'selection', 'mesh']) store.on(evt, rr);
+    store.on('view', (p) => { if ('meshColor' in p || 'colorBy' in p) rr(); });
+    store.on('livemove', (m) => this.liveMove(m));
+    this.render();
+  }
+
+  schedule() {
+    if (this.pending) return;
+    this.pending = true;
+    requestAnimationFrame(() => {
+      this.pending = false;
+      this.render();
+    });
+  }
+
+  // ------------------------------------------------------------ building blocks
+
+  head(icon, title, sub) {
+    this.subEl.textContent = title;
+    return h('div', { class: 'settings-head' },
+      h('span', { class: 'sh-icon', html: icon }),
+      h('div', { class: 'sh-text' }, h('div', { class: 'sh-title' }, title), h('div', { class: 'sh-sub' }, sub)));
+  }
+
+  sec(title, ...content) {
+    const s = h('section', { class: 'sec' + (this.closed.has(title) ? ' collapsed' : '') });
+    s.append(
+      h('button', {
+        class: 'sec-head', type: 'button',
+        onclick: () => {
+          if (this.closed.has(title)) this.closed.delete(title);
+          else this.closed.add(title);
+          s.classList.toggle('collapsed');
+        },
+      }, h('span', { class: 'sec-caret' }, '▾'), title),
+      h('div', { class: 'sec-body' }, ...content));
+    return s;
+  }
+
+  field(label, control, unit = '') {
+    return h('div', { class: 'field' },
+      h('label', { class: 'field-label' }, label),
+      h('div', { class: 'field-ctl' }, control),
+      h('span', { class: 'field-unit', html: unit }));
+  }
+
+  /** Numeric field: accepts expressions, commits on Enter/blur, ↑/↓ nudges by 1 (Shift: 10, Alt: 0.1). */
+  num(value, onCommit, fkey, { disabled = false, nudge = true } = {}) {
+    const inp = h('input', {
+      class: 'inp num', type: 'text', inputmode: 'decimal', spellcheck: 'false', autocomplete: 'off',
+      value: fmtInput(value), 'data-fkey': fkey, disabled,
+    });
+    inp.addEventListener('change', () => {
+      const v = parseNum(inp.value);
+      if (!Number.isFinite(v)) {
+        inp.classList.add('err');
+        this.store.log(`“${inp.value}” is not a number.`, 'error');
+        return;
+      }
+      onCommit(v);
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') inp.blur();
+      else if (nudge && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        const v = parseNum(inp.value);
+        if (!Number.isFinite(v)) return;
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : e.altKey ? 0.1 : 1;
+        const nv = round(v + (e.key === 'ArrowUp' ? step : -step), 4);
+        inp.value = fmtInput(nv);
+        onCommit(nv);
+      }
+    });
+    return inp;
+  }
+
+  btn(label, onclick, { icon, cls = '', title, disabled } = {}) {
+    return h('button', { class: `btn ${cls}`, type: 'button', onclick, title, disabled },
+      icon ? h('span', { class: 'btn-icon', html: ICONS[icon] || icon }) : null, label);
+  }
+
+  seg(options, value, onPick) {
+    return h('div', { class: 'seg' }, options.map(([k, label]) =>
+      h('button', { type: 'button', class: k === value ? 'on' : '', onclick: () => onPick(k) }, label)));
+  }
+
+  table(headers, rows, cls = '') {
+    return h('table', { class: `props ${cls}` },
+      headers ? h('thead', null, h('tr', null, headers.map((t) => h('th', null, t)))) : null,
+      h('tbody', null, rows));
+  }
+
+  templateCards() {
+    return h('div', { class: 'tplgrid' }, Object.entries(TEMPLATES).map(([key, t]) =>
+      h('button', {
+        class: 'tplcard' + (this.store.model.template === key ? ' current' : ''), type: 'button',
+        onclick: () => this.store.loadTemplate(key),
+      },
+      h('span', { class: 'tpl-icon', html: ICONS[{ planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa' }[key]] }),
+      h('span', { class: 'tpl-text' }, h('b', null, t.label), h('span', null, t.description)))));
+  }
+
+  domainTable() {
+    const s = this.store;
+    return this.table(['#', 'Name', 'Type', 'Material'], s.parts.map((p, i) =>
+      h('tr', { class: 'clickable' + (p.visible ? '' : ' dim'), onclick: () => s.setTreeNode('part:' + p.id) },
+        h('td', { class: 'n' }, i + 1),
+        h('td', null, h('i', { class: 'sw', style: { background: displayColor(p, s.view.colorBy, i) } }), p.name),
+        h('td', null, PART_TYPES[p.type].label),
+        h('td', null, MATERIAL_MAP[p.material]?.formula || '—'))), 'domtable');
+  }
+
+  // ------------------------------------------------------------ render
+
+  render() {
+    const s = this.store;
+    const node = s.treeNode;
+    const fkey = document.activeElement?.dataset?.fkey;
+    const hadFocus = fkey && this.el.contains(document.activeElement);
+    const scroll = this.el.scrollTop;
+    let content;
+    if (node.startsWith('part:')) {
+      const p = s.part(node.slice(5));
+      content = p ? this.partView(p) : this.geomView();
+    } else if (node.startsWith('mat:')) content = this.materialView(node.slice(4));
+    else if (node === 'model') content = this.modelView();
+    else if (node === 'comp') content = this.compView();
+    else if (node === 'materials') content = this.libraryView();
+    else if (node === 'mesh') content = this.meshView();
+    else if (node === 'mesh-size') content = this.meshSizeView();
+    else if (node === 'mesh-swept') content = this.sweptView();
+    else content = this.geomView();
+    this.el.replaceChildren(...content.filter(Boolean));
+    this.el.scrollTop = this.lastNode === node ? scroll : 0;
+    this.lastNode = node;
+    if (hadFocus) {
+      const t = this.el.querySelector(`[data-fkey="${fkey}"]`);
+      if (t && !t.disabled) {
+        t.focus();
+        if (t.select && t.type === 'text') t.select();
+      }
+    }
+  }
+
+  liveMove({ id, pos }) {
+    if (this.store.treeNode !== 'part:' + id) return;
+    ['cx', 'cy', 'cz'].forEach((k, i) => {
+      const inp = this.el.querySelector(`[data-fkey="${k}"]`);
+      if (inp) inp.value = fmtInput(round(pos[i], 2));
+    });
+  }
+
+  // ------------------------------------------------------------ object (domain)
+
+  partView(p) {
+    const s = this.store;
+    const def = PART_TYPES[p.type];
+    const idx = s.indexOf(p.id);
+    const mat = MATERIAL_MAP[p.material];
+    const setParam = (k) => (v) => s.updatePart(p.id, { params: { [k]: v } }, `Edit ${p.name}`);
+
+    const nameInput = h('input', { class: 'inp', type: 'text', value: p.name, 'data-fkey': 'name', spellcheck: 'false' });
+    nameInput.addEventListener('change', () => {
+      const name = nameInput.value.trim();
+      if (name && name !== p.name) s.updatePart(p.id, { name }, 'Rename object');
+    });
+    nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') nameInput.blur(); });
+
+    const shape = def.fields.map((f) => this.field(f.label, this.num(p.params[f.key], setParam(f.key), f.key), 'nm'));
+    if (def.hasAxis) {
+      shape.push(this.field('Axis', this.seg([['x', 'x'], ['y', 'y'], ['z', 'z']], p.params.axis,
+        (axis) => s.updatePart(p.id, { params: { axis } }, `Rotate ${p.name}`))));
+    }
+
+    const matSelect = h('select', { class: 'inp', 'data-fkey': 'material', onchange: (e) => s.assignMaterial(p.id, e.target.value) },
+      Object.entries(CATEGORY_LABEL).map(([cat, label]) =>
+        h('optgroup', { label }, MATERIALS.filter((m) => m.category === cat).map((m) =>
+          h('option', { value: m.id, selected: m.id === p.material }, `${m.formula} — ${m.name}`)))));
+    const matSummary = mat ? h('div', { class: 'matline' },
+      h('span', { class: 'matline-icon', html: matIcon(mat.color) }),
+      h('span', { html: PROPS.filter((pr) => mat.props[pr.key] != null).slice(0, 3)
+        .map((pr) => `${pr.sym} = ${fmtNum(mat.props[pr.key])}${pr.unit === '1' ? '' : ' ' + pr.unit}`).join(' &nbsp;·&nbsp; ') }),
+      h('button', { class: 'link', type: 'button', onclick: () => s.setTreeNode('mat:' + mat.id) }, 'Details')) : null;
+
+    let dopingSec = null;
+    if (isSemiconductor(p.material)) {
+      const d = p.doping || { type: 'i', conc: 1e15 };
+      const setDoping = (patch) => s.updatePart(p.id, { doping: { ...d, ...patch } }, `Dope ${p.name}`);
+      const readout = h('div', { class: 'dop-readout' },
+        h('i', { class: 'sw', style: { background: dopingColor(d) } }),
+        d.type === 'i' ? 'Intrinsic (undoped)' : `${DOPING_LABEL[d.type]} · ${fmtSci(d.conc)} cm⁻³`);
+      const rows = [this.field('Type', this.seg([['n', 'n-type'], ['p', 'p-type'], ['i', 'Intrinsic']], d.type, (type) => setDoping({ type })))];
+      if (d.type !== 'i') {
+        const slider = h('input', { class: 'range', type: 'range', min: 14, max: 21, step: 0.1, value: Math.log10(d.conc), 'data-fkey': 'dopeslider' });
+        slider.addEventListener('input', () => {
+          const conc = 10 ** parseFloat(slider.value);
+          readout.lastChild.textContent = `${DOPING_LABEL[d.type]} · ${fmtSci(conc)} cm⁻³`;
+          readout.firstChild.style.background = dopingColor({ type: d.type, conc });
+        });
+        slider.addEventListener('change', () => setDoping({ conc: +(10 ** parseFloat(slider.value)).toPrecision(2) }));
+        rows.push(
+          this.field('Concentration', this.num(d.conc, (v) => {
+            if (v > 0) setDoping({ conc: clamp(v, 1e10, 1e22) });
+            else s.log('Doping concentration must be positive.', 'error');
+          }, 'conc', { nudge: false }), 'cm⁻³'),
+          h('div', { class: 'range-row' }, h('span', null, '10¹⁴'), slider, h('span', null, '10²¹')));
+      }
+      rows.push(readout, h('p', { class: 'note' },
+        'Source and drain are doped heavily (≈10²⁰ cm⁻³) to conduct well; the channel is lightly doped or undoped so the gate can switch it.'));
+      dopingSec = this.sec('Doping', ...rows);
+    }
+
+    const b = partBox(p);
+    const rng = (i) => `${fmtNum(round(b.min[i], 2))} … ${fmtNum(round(b.max[i], 2))}`;
+    return [
+      this.head(ICONS[p.type], p.name, `${def.label} · domain ${idx + 1}`),
+      this.sec('Label', this.field('Name', nameInput)),
+      this.sec('Size and Shape', ...shape, h('p', { class: 'note' }, def.hint)),
+      this.sec('Position',
+        this.field('Center x', this.num(p.params.cx, setParam('cx'), 'cx'), 'nm'),
+        this.field('Center y', this.num(p.params.cy, setParam('cy'), 'cy'), 'nm'),
+        this.field('Center z', this.num(p.params.cz, setParam('cz'), 'cz'), 'nm'),
+        h('p', { class: 'note' }, 'Tip: use ↑/↓ in a field to nudge by 1 nm (Shift 10, Alt 0.1), or the Move tool to drag in 3-D.')),
+      this.sec('Material', this.field('Material', matSelect), matSummary),
+      dopingSec,
+      this.sec('Information',
+        this.table(null, [
+          ['Volume', `${fmtNum(partVolume(p), 5)} nm³`],
+          ['Extent x', `${rng(0)} nm`], ['Extent y', `${rng(1)} nm`], ['Extent z', `${rng(2)} nm`],
+        ].map(([k, v]) => h('tr', null, h('td', null, k), h('td', { class: 'v' }, v))))),
+      h('div', { class: 'btn-row pad' },
+        this.btn('Zoom to', () => this.actions.focusPart(p.id), { icon: 'target' }),
+        this.btn('Duplicate', () => s.duplicatePart(p.id), { icon: 'duplicate' }),
+        this.btn(p.visible ? 'Hide' : 'Show', () => s.setVisible(p.id, !p.visible), { icon: p.visible ? 'eyeOff' : 'eye' }),
+        this.btn('Delete', () => s.deletePart(p.id), { icon: 'trash', cls: 'danger' })),
+    ];
+  }
+
+  // ------------------------------------------------------------ geometry / model
+
+  addButtons() {
+    return h('div', { class: 'btn-row' }, Object.entries(PART_TYPES).map(([type, def]) =>
+      this.btn(def.label, () => this.store.addPart(type), { icon: type, title: def.hint })));
+  }
+
+  geomView() {
+    const s = this.store;
+    const b = modelBox(s.parts);
+    const dim = (i) => fmtNum(round(b.max[i] - b.min[i], 2));
+    return [
+      this.head(ICONS.geometry, 'Geometry 1', `${s.parts.length} domains · length unit nm`),
+      this.sec('Units',
+        this.field('Length unit', h('select', { class: 'inp', disabled: true }, h('option', null, 'nm'))),
+        h('p', { class: 'note' }, `Device size ${dim(0)} × ${dim(1)} × ${dim(2)} nm. x runs from source to drain, y across the width, z is vertical.`)),
+      this.sec('Domains', this.domainTable(),
+        h('p', { class: 'note' }, 'Click a row, or click a solid in the Graphics window, to edit it.')),
+      this.sec('Add Object', this.addButtons(),
+        h('p', { class: 'note' }, 'New objects appear above the device and are selected so you can set their size, position and material.')),
+      this.sec('Device Templates', this.templateCards()),
+    ];
+  }
+
+  modelView() {
+    const s = this.store;
+    const nameInput = h('input', { class: 'inp', type: 'text', value: s.model.name, 'data-fkey': 'modelname', spellcheck: 'false' });
+    nameInput.addEventListener('change', () => s.rename(nameInput.value));
+    nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') nameInput.blur(); });
+    const kbd = (t) => h('kbd', null, t);
+    return [
+      this.head(ICONS.model, `${s.model.name}.nano`, 'Model'),
+      this.sec('Model', this.field('Name', nameInput),
+        h('p', { class: 'note' }, 'The model is saved automatically in this browser. Use Save to export it as a file.')),
+      this.sec('Start from a Template', this.templateCards()),
+      this.sec('Quick Guide',
+        h('ul', { class: 'guide' },
+          h('li', null, kbd('Left-drag'), ' rotate · ', kbd('Right-drag'), ' pan · ', kbd('Wheel'), ' zoom'),
+          h('li', null, kbd('Click'), ' a solid to select it, ', kbd('Double-click'), ' to zoom to it'),
+          h('li', null, 'Assign a material from the ', h('b', null, 'Materials'), ' tab or the Settings window'),
+          h('li', null, 'Add solids from the ', h('b', null, 'Geometry'), ' tab, then edit size and position'),
+          h('li', null, 'Press ', h('b', null, 'Build Mesh'), ' to mesh the device; use ', h('b', null, 'Clip'), ' to look inside'),
+          h('li', null, kbd('F'), ' fit · ', kbd('T'), ' transparency · ', kbd('Del'), ' delete · ', kbd('Ctrl/⌘ Z'), ' undo'))),
+    ];
+  }
+
+  compView() {
+    const s = this.store;
+    const used = new Set(s.parts.map((p) => p.material));
+    const vol = s.parts.reduce((a, p) => a + partVolume(p), 0);
+    return [
+      this.head(ICONS.component, 'Component 1', '3-D component'),
+      this.sec('Summary', this.table(null, [
+        ['Domains', s.parts.length],
+        ['Materials in use', used.size],
+        ['Total solid volume', `${fmtNum(vol, 5)} nm³`],
+        ['Mesh', s.mesh ? `${fmtInt(s.mesh.stats.tets)} tetrahedra` : 'not built'],
+      ].map(([k, v]) => h('tr', null, h('td', null, k), h('td', { class: 'v' }, v))))),
+      this.sec('Coordinate System',
+        h('p', { class: 'note' }, 'x: transport direction, from source to drain. y: device width. z: vertical (growth) direction. All lengths are in nanometres.')),
+      this.sec('Domains', this.domainTable()),
+    ];
+  }
+
+  // ------------------------------------------------------------ materials
+
+  libraryView() {
+    const s = this.store;
+    const sel = s.selected;
+    const banner = h('div', { class: 'callout' }, sel
+      ? ['Click a material to assign it to ', h('b', null, sel.name), '.']
+      : 'Select a solid in the Graphics window, then click a material to assign it. With nothing selected, a click opens the material’s properties.');
+    return [
+      this.head(ICONS.materials, 'Materials', 'Material library'),
+      h('div', { class: 'pad' }, banner),
+      ...Object.entries(CATEGORY_LABEL).map(([cat, label]) =>
+        this.sec(label, h('div', { class: 'matgrid' }, MATERIALS.filter((m) => m.category === cat).map((m) =>
+          h('button', {
+            class: 'matcard' + (sel && sel.material === m.id ? ' current' : ''), type: 'button', title: m.about,
+            onclick: () => (sel ? s.assignMaterial(sel.id, m.id) : s.setTreeNode('mat:' + m.id)),
+          },
+          h('span', { class: 'mc-icon', html: matIcon(m.color) }),
+          h('span', { class: 'mc-text' }, h('b', null, m.formula), h('span', null, m.name))))))),
+    ];
+  }
+
+  materialView(id) {
+    const s = this.store;
+    const m = MATERIAL_MAP[id];
+    if (!m) return this.libraryView();
+    const users = s.parts.filter((p) => p.material === id);
+    const others = s.parts.filter((p) => p.material !== id);
+    const add = h('select', { class: 'inp', onchange: (e) => { if (e.target.value) s.assignMaterial(e.target.value, id); } },
+      h('option', { value: '' }, 'Add a domain…'),
+      others.map((p) => h('option', { value: p.id }, `${s.indexOf(p.id) + 1} · ${p.name}`)));
+    return [
+      this.head(matIcon(m.color), m.name, `${m.formula} · ${CATEGORY_LABEL[m.category]}`),
+      this.sec('About', h('p', { class: 'note strong' }, m.about)),
+      this.sec('Material Contents', this.table(['Property', 'Symbol', 'Value', 'Unit'],
+        PROPS.filter((pr) => m.props[pr.key] != null).map((pr) => h('tr', null,
+          h('td', null, pr.label), h('td', { html: pr.sym }), h('td', { class: 'v' }, fmtNum(m.props[pr.key])), h('td', { class: 'u' }, pr.unit)))),
+        h('p', { class: 'note' }, 'Typical room-temperature values for teaching.')),
+      this.sec('Geometric Entity Selection',
+        users.length
+          ? h('div', { class: 'chips' }, users.map((p) => h('button', {
+            class: 'chip', type: 'button', onclick: () => s.setTreeNode('part:' + p.id),
+          }, h('i', { style: { background: m.color } }), `${s.indexOf(p.id) + 1} · ${p.name}`)))
+          : h('p', { class: 'note' }, 'This material is not assigned to any domain.'),
+        others.length ? h('div', { class: 'field-wide' }, add) : null),
+    ];
+  }
+
+  // ------------------------------------------------------------ mesh
+
+  sizeFields() {
+    const s = this.store;
+    const ms = s.model.mesh;
+    const hNow = elementSize(s.model);
+    const preset = h('select', {
+      class: 'inp', 'data-fkey': 'preset', disabled: ms.custom,
+      onchange: (e) => s.setMeshSettings({ preset: e.target.value }),
+    }, SIZE_PRESETS.map((p) => h('option', { value: p.key, selected: p.key === ms.preset }, p.label)));
+    const custom = h('label', { class: 'check' },
+      h('input', { type: 'checkbox', checked: ms.custom, onchange: (e) => s.setMeshSettings({ custom: e.target.checked, hmax: ms.custom ? ms.hmax : hNow }) }),
+      'Custom maximum element size');
+    return [
+      this.field('Element size', preset),
+      custom,
+      this.field('Maximum size', this.num(hNow, (v) => {
+        if (v > 0) s.setMeshSettings({ hmax: v });
+        else s.log('Element size must be positive.', 'error');
+      }, 'hmax', { disabled: !ms.custom, nudge: false }), 'nm'),
+      s.mesh && Math.abs(s.mesh.h - hNow) > 1e-9
+        ? h('div', { class: 'callout warn' }, `The plotted mesh was built with ${fmtNum(s.mesh.h)} nm. Build the mesh again to apply the new size.`)
+        : null,
+    ];
+  }
+
+  histogram(stats) {
+    const c = h('canvas', { class: 'hist', width: 600, height: 230 });
+    const ctx = c.getContext('2d');
+    const { hist } = stats;
+    const n = hist.length;
+    const max = Math.max(...hist, 1);
+    const L = 14, R = 14, T = 12, B = 44;
+    const W = c.width - L - R, H = c.height - T - B;
+    ctx.strokeStyle = '#e3e8ee';
+    ctx.lineWidth = 2;
+    for (let i = 0; i <= 4; i++) {
+      const y = T + (H * i) / 4;
+      ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + W, y); ctx.stroke();
+    }
+    for (let i = 0; i < n; i++) {
+      const bh = (hist[i] / max) * H;
+      ctx.fillStyle = qualityColor((i + 0.5) / n);
+      ctx.fillRect(L + (W * i) / n + 2, T + H - bh, W / n - 4, bh);
+    }
+    ctx.fillStyle = '#5b6878';
+    ctx.font = '22px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif';
+    ctx.textBaseline = 'top';
+    [['0', 'left', L], ['0.5', 'center', L + W / 2], ['1', 'right', L + W]].forEach(([t, a, x]) => {
+      ctx.textAlign = a;
+      ctx.fillText(t, x, T + H + 10);
+    });
+    return c;
+  }
+
+  meshView() {
+    const s = this.store;
+    const M = s.mesh;
+    const out = [
+      this.head(ICONS.mesh, 'Mesh 1', M ? `${fmtInt(M.stats.tets)} tetrahedral elements` : 'Not built'),
+      h('div', { class: 'btn-row pad' },
+        this.btn(M ? 'Rebuild Mesh' : 'Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' }),
+        this.btn('Clear', () => this.actions.clearMesh(), { disabled: !M })),
+      this.sec('Element Size', ...this.sizeFields()),
+    ];
+    if (!M) {
+      out.push(h('div', { class: 'pad' }, h('div', { class: 'callout' },
+        'Meshing divides every solid into small tetrahedra. A simulator solves the device equations (Poisson, drift–diffusion, …) on these elements, so thin layers such as the gate oxide need enough elements across them.')));
+      return out;
+    }
+    const st = M.stats;
+    out.push(
+      this.sec('Plot', this.field('Color', this.seg([['domain', 'Domains'], ['quality', 'Element quality']], s.view.meshColor,
+        (meshColor) => s.setView({ meshColor }))),
+        h('p', { class: 'note' }, 'Turn on Clip in the Graphics toolbar to slice through the elements.')),
+      this.sec('Statistics', this.table(null, [
+        ['Domains meshed', fmtInt(st.domains)],
+        ['Mesh vertices', fmtInt(st.vertices)],
+        ['Tetrahedra', fmtInt(st.tets)],
+        ['Swept prisms (×3 tetrahedra)', fmtInt(st.prisms)],
+        ['Maximum element size', `${fmtNum(M.h)} nm`],
+        ['Minimum element quality', st.qmin.toFixed(3)],
+        ['Average element quality', st.qavg.toFixed(3)],
+        ['Build time', `${st.time.toFixed(0)} ms`],
+      ].map(([k, v]) => h('tr', null, h('td', null, k), h('td', { class: 'v' }, v))))),
+      this.sec('Element Quality Histogram', this.histogram(st),
+        h('p', { class: 'note' }, 'Quality 1 is a perfectly regular tetrahedron; values near 0 are flat “sliver” elements. Thin layers meshed with a coarse size produce stretched, lower-quality elements.')),
+      this.sec('Elements per Domain', this.table(['#', 'Domain', 'Elements', 'Min. q'], M.domains.map((d) => {
+        const p = s.part(d.partId);
+        if (!p) return null;
+        return h('tr', { class: 'clickable', onclick: () => s.select(p.id) },
+          h('td', { class: 'n' }, s.indexOf(p.id) + 1),
+          h('td', null, h('i', { class: 'sw', style: { background: displayColor(p, s.view.colorBy, s.indexOf(p.id)) } }), p.name),
+          h('td', { class: 'v' }, fmtInt(d.nTets)),
+          h('td', { class: 'v' }, d.qmin.toFixed(2)));
+      }), 'domtable')));
+    return out;
+  }
+
+  meshSizeView() {
+    const s = this.store;
+    const diag = boxDiagonal(modelBox(s.parts.map((p) => ({ ...p, visible: true }))));
+    return [
+      this.head(ICONS.size, 'Size', 'Mesh 1'),
+      this.sec('Element Size', ...this.sizeFields()),
+      this.sec('Predefined Sizes', this.table(['Preset', 'Max. size'], SIZE_PRESETS.map((p) =>
+        h('tr', { class: 'clickable' + (!s.model.mesh.custom && p.key === s.model.mesh.preset ? ' current' : ''),
+          onclick: () => s.setMeshSettings({ preset: p.key, custom: false }) },
+        h('td', null, p.label), h('td', { class: 'v' }, `${fmtNum(+(diag * p.f).toPrecision(3))} nm`)))),
+        h('p', { class: 'note' }, `Presets scale with the device diagonal (${fmtNum(round(diag, 1))} nm).`)),
+      h('div', { class: 'btn-row pad' },
+        this.btn('Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' })),
+    ];
+  }
+
+  sweptView() {
+    const s = this.store;
+    const hNow = elementSize(s.model);
+    return [
+      this.head(ICONS.tetra, 'Swept Tetrahedral 1', 'Mesh 1'),
+      this.sec('How the Mesh is Built',
+        h('ol', { class: 'guide' },
+          h('li', null, 'The cross-section of each solid is triangulated with the chosen element size.'),
+          h('li', null, 'The triangles are swept along the solid’s axis in layers, giving triangular prisms.'),
+          h('li', null, 'Each prism is split into three tetrahedra. The split follows the vertex numbering, so neighbouring elements always share complete faces (a conforming mesh).'))),
+      this.sec('Sweep Plan', this.table(['#', 'Domain', 'Triangles', 'Layers'], s.parts.map((p, i) => {
+        const cs = crossSection(p, hNow);
+        return h('tr', null, h('td', { class: 'n' }, i + 1), h('td', null, p.name),
+          h('td', { class: 'v' }, fmtInt(cs.tris.length / 3)), h('td', { class: 'v' }, sweepLayers(cs.L, hNow)));
+      }), 'domtable'),
+      h('p', { class: 'note' }, `With a maximum element size of ${fmtNum(hNow)} nm.`)),
+      h('div', { class: 'btn-row pad' },
+        this.btn('Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' })),
+    ];
+  }
+}
