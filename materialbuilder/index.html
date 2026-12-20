@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Optional CORS proxy for static hosting (see worker/cors-proxy.js), e.g. https://mb-proxy.<you>.workers.dev -->
+  <meta name="mb-proxy" content="" />
+  <title>MaterialBuilder — atomic structure workbench</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='6' fill='%234f8cff'/><ellipse cx='16' cy='16' rx='14' ry='5.5' fill='none' stroke='%237c5cff' stroke-width='2'/></svg>" />
+  <link rel="stylesheet" href="css/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <!-- ============ top bar ============ -->
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" class="logo"><circle cx="16" cy="16" r="5" fill="url(#lg)"/><ellipse cx="16" cy="16" rx="14" ry="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><ellipse cx="16" cy="16" rx="14" ry="5.5" fill="none" stroke="currentColor" stroke-width="1.6" transform="rotate(60 16 16)"/><ellipse cx="16" cy="16" rx="14" ry="5.5" fill="none" stroke="currentColor" stroke-width="1.6" transform="rotate(120 16 16)"/><defs><radialGradient id="lg" cx="40%" cy="35%"><stop offset="0" stop-color="#9cc2ff"/><stop offset="1" stop-color="#4f6cff"/></radialGradient></defs></svg>
+        <span>Material<b>Builder</b></span>
+      </div>
+      <nav class="menus" id="menus">
+        <div class="menu">
+          <button class="menu-btn">File</button>
+          <div class="menu-pop">
+            <button data-cmd="new"><span>New (empty)</span></button>
+            <button data-cmd="open"><span>Open file…</span><kbd>⌘O</kbd></button>
+            <button data-cmd="database"><span>Import from database…</span><kbd>⌘K</kbd></button>
+            <hr />
+            <div class="menu-label">Export</div>
+            <button data-cmd="export-xyz"><span>XYZ</span></button>
+            <button data-cmd="export-extxyz"><span>Extended XYZ (all frames)</span></button>
+            <button data-cmd="export-poscar"><span>POSCAR (VASP)</span></button>
+            <button data-cmd="export-cif"><span>CIF</span></button>
+            <hr />
+            <button data-cmd="screenshot"><span>Save image (PNG)</span><kbd>P</kbd></button>
+          </div>
+        </div>
+        <div class="menu">
+          <button class="menu-btn">Edit</button>
+          <div class="menu-pop">
+            <button data-cmd="undo"><span>Undo</span><kbd>⌘Z</kbd></button>
+            <button data-cmd="redo"><span>Redo</span><kbd>⇧⌘Z</kbd></button>
+            <hr />
+            <button data-cmd="select-all"><span>Select all</span><kbd>⌘A</kbd></button>
+            <button data-cmd="select-invert"><span>Invert selection</span></button>
+            <button data-cmd="select-element"><span>Select same element</span></button>
+            <button data-cmd="select-fragment"><span>Select connected fragment</span></button>
+            <hr />
+            <button data-cmd="add-precise"><span>Add atom at coordinates…</span><kbd>⇧A</kbd></button>
+            <button data-cmd="saturate"><span>Add hydrogens</span><kbd>H</kbd></button>
+            <button data-cmd="delete"><span>Delete selected</span><kbd>⌫</kbd></button>
+            <hr />
+            <button data-cmd="center"><span>Center structure</span></button>
+            <button data-cmd="wrap"><span>Wrap atoms into cell</span></button>
+          </div>
+        </div>
+        <div class="menu">
+          <button class="menu-btn">Build</button>
+          <div class="menu-pop wide" id="build-menu"></div>
+        </div>
+        <div class="menu">
+          <button class="menu-btn">View</button>
+          <div class="menu-pop">
+            <button data-cmd="fit"><span>Fit to window</span><kbd>F</kbd></button>
+            <button data-cmd="view-x"><span>Look along x</span></button>
+            <button data-cmd="view-y"><span>Look along y</span></button>
+            <button data-cmd="view-z"><span>Look along z</span></button>
+            <hr />
+            <button data-cmd="style-ballstick"><span>Ball &amp; stick</span><kbd>1</kbd></button>
+            <button data-cmd="style-spacefill"><span>Space-filling</span><kbd>2</kbd></button>
+            <button data-cmd="style-sticks"><span>Sticks</span><kbd>3</kbd></button>
+            <hr />
+            <button data-cmd="toggle-projection"><span>Toggle orthographic</span><kbd>O</kbd></button>
+            <button data-cmd="toggle-theme"><span>Toggle light / dark</span></button>
+          </div>
+        </div>
+        <button class="menu-btn accent" data-cmd="database">
+          <svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+          Databases
+        </button>
+      </nav>
+      <div class="doc-title"><span id="doc-name">Untitled</span><span class="doc-formula" id="doc-formula"></span></div>
+      <div class="top-actions">
+        <button class="icon-btn" data-cmd="undo" title="Undo (⌘Z)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+        <button class="icon-btn" data-cmd="redo" title="Redo (⇧⌘Z)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+        <span class="sep"></span>
+        <button class="icon-btn" data-cmd="open" title="Open file (⌘O)"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
+        <button class="icon-btn" data-cmd="screenshot" title="Save image"><svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></button>
+        <button class="icon-btn" data-cmd="toggle-theme" title="Light / dark"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+        <button class="icon-btn" data-cmd="help" title="Help &amp; shortcuts (?)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg></button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- ============ tool rail ============ -->
+      <aside class="toolrail" id="toolrail">
+        <button class="tool active" data-mode="select" data-tip="Select / rotate  (V)&#10;Click: select · ⇧-click: add to selection&#10;⇧-drag: box select · double-click: fragment">
+          <svg viewBox="0 0 24 24"><path d="M5 3l6.5 17 2.3-6.9L21 11z"/></svg>
+        </button>
+        <button class="tool" data-mode="add" data-tip="Add atom  (A)&#10;Click an atom to bond a new atom to it,&#10;or click empty space near atoms">
+          <svg viewBox="0 0 24 24"><circle cx="10" cy="14" r="6"/><path d="M18 3v6M15 6h6"/></svg>
+        </button>
+        <button class="tool" data-mode="delete" data-tip="Delete atom  (D)&#10;Click atoms to remove them">
+          <svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></svg>
+        </button>
+        <button class="tool" data-mode="move" data-tip="Move atoms  (M)&#10;Drag an atom (or the selection)&#10;in the screen plane">
+          <svg viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3"/></svg>
+        </button>
+        <span class="rail-sep"></span>
+        <button class="tool" data-cmd="add-precise" data-tip="Add atom at exact coordinates  (⇧A)">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
+        </button>
+        <button class="tool" data-cmd="saturate" data-tip="Add hydrogens  (H)&#10;Fill open valences of the selection (or everything)">
+          <svg viewBox="0 0 24 24"><text x="12" y="16.5" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor" stroke="none">H</text><path d="M19 3v5M16.5 5.5h5"/></svg>
+        </button>
+        <span class="rail-sep"></span>
+        <button class="tool" data-cmd="fit" data-tip="Fit to window  (F)">
+          <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+        </button>
+      </aside>
+
+      <!-- ============ viewport ============ -->
+      <section class="viewport" id="viewport">
+        <div class="element-bar" id="element-bar"></div>
+        <div class="view-buttons">
+          <button data-cmd="view-a" title="Look along a">a</button>
+          <button data-cmd="view-b" title="Look along b">b</button>
+          <button data-cmd="view-c" title="Look along c">c</button>
+          <span class="vsep"></span>
+          <button data-cmd="view-x" title="Look along x">x</button>
+          <button data-cmd="view-y" title="Look along y">y</button>
+          <button data-cmd="view-z" title="Look along z">z</button>
+          <span class="vsep"></span>
+          <button data-cmd="toggle-projection" id="proj-btn" title="Perspective / orthographic (O)">persp</button>
+        </div>
+        <div class="hover-tip" id="hover-tip"></div>
+        <div class="mode-hint" id="mode-hint"></div>
+        <div class="drop-overlay" id="drop-overlay"><div>Drop structure files here<small>xyz · extxyz · POSCAR · CONTCAR · XDATCAR · cif · pdb · sdf/mol</small></div></div>
+        <div class="select-box" id="select-box"></div>
+        <div class="traj-bar" id="traj-bar" hidden>
+          <button class="icon-btn" id="traj-first" title="First frame"><svg viewBox="0 0 24 24"><path d="M19 20L9 12l10-8z"/><path d="M5 19V5"/></svg></button>
+          <button class="icon-btn play" id="traj-play" title="Play / pause (Space)"><svg viewBox="0 0 24 24" class="i-play"><path d="M7 4l13 8-13 8z" fill="currentColor"/></svg><svg viewBox="0 0 24 24" class="i-pause"><rect x="6" y="4" width="4" height="16" fill="currentColor"/><rect x="14" y="4" width="4" height="16" fill="currentColor"/></svg></button>
+          <button class="icon-btn" id="traj-last" title="Last frame"><svg viewBox="0 0 24 24"><path d="M5 4l10 8-10 8z"/><path d="M19 5v14"/></svg></button>
+          <input type="range" id="traj-slider" min="0" max="0" value="0" />
+          <span class="traj-label" id="traj-label">1 / 1</span>
+          <select id="traj-fps" title="Playback speed">
+            <option value="5">5 fps</option><option value="15" selected>15 fps</option><option value="30">30 fps</option><option value="60">60 fps</option>
+          </select>
+          <span class="traj-info" id="traj-info"></span>
+        </div>
+      </section>
+
+      <!-- ============ side panel ============ -->
+      <aside class="sidepanel">
+        <div class="tabs" id="tabs">
+          <button class="tab active" data-tab="atom">Atoms</button>
+          <button class="tab" data-tab="structure">Structure</button>
+          <button class="tab" data-tab="display">Display</button>
+        </div>
+
+        <div class="tab-body active" data-tab="atom">
+          <section class="card">
+            <div class="card-head"><h3>Periodic table</h3><span class="hint">click to pick the element to add</span></div>
+            <div id="ptable"></div>
+            <div class="legend" id="pt-legend"></div>
+          </section>
+          <section class="card" id="element-card"></section>
+          <section class="card" id="selection-card"></section>
+        </div>
+
+        <div class="tab-body" data-tab="structure">
+          <section class="card" id="summary-card"></section>
+          <section class="card" id="cell-card"></section>
+          <section class="card">
+            <div class="card-head"><h3>Atoms</h3><span class="hint" id="atom-count"></span></div>
+            <div class="atom-table-wrap"><table class="atom-table" id="atom-table"><thead><tr><th>#</th><th>El</th><th>x</th><th>y</th><th>z</th></tr></thead><tbody></tbody></table></div>
+          </section>
+        </div>
+
+        <div class="tab-body" data-tab="display">
+          <section class="card">
+            <div class="card-head"><h3>Representation</h3></div>
+            <div class="seg" id="style-seg">
+              <button data-style="ballstick" class="active">Ball &amp; stick</button>
+              <button data-style="spacefill">Space-filling</button>
+              <button data-style="sticks">Sticks</button>
+            </div>
+            <label class="field"><span>Atom size</span><input type="range" id="atom-scale" min="0.4" max="1.8" step="0.05" value="1" /><output id="atom-scale-out">1.00</output></label>
+            <label class="field"><span>Bond tolerance</span><input type="range" id="bond-tol" min="0.9" max="1.5" step="0.01" value="1.15" /><output id="bond-tol-out">1.15</output></label>
+            <div class="checks">
+              <label><input type="checkbox" id="show-bonds" checked /> Bonds</label>
+              <label><input type="checkbox" id="show-cell" checked /> Unit cell</label>
+              <label><input type="checkbox" id="show-boundary" checked /> Boundary atoms</label>
+            </div>
+            <label class="field"><span>Labels</span>
+              <select id="labels-select"><option value="none">Selected only</option><option value="element">Element</option><option value="index">Element + index</option></select>
+            </label>
+          </section>
+          <section class="card">
+            <div class="card-head"><h3>Periodic images</h3><span class="hint">display only</span></div>
+            <div class="triple" id="repeat-inputs">
+              <label>a<input type="number" min="1" max="8" value="1" /></label>
+              <label>b<input type="number" min="1" max="8" value="1" /></label>
+              <label>c<input type="number" min="1" max="8" value="1" /></label>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-head"><h3>Camera &amp; theme</h3></div>
+            <div class="seg" id="proj-seg">
+              <button data-proj="perspective" class="active">Perspective</button>
+              <button data-proj="orthographic">Orthographic</button>
+            </div>
+            <div class="seg" id="theme-seg">
+              <button data-theme="dark" class="active">Dark</button>
+              <button data-theme="light">Light</button>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="statusbar">
+      <span class="pill" id="status-mode">Select</span>
+      <span id="status-msg">Ready</span>
+      <span class="grow"></span>
+      <span id="status-measure"></span>
+      <span id="status-info"></span>
+    </footer>
+  </div>
+
+  <input type="file" id="file-input" multiple hidden accept=".xyz,.extxyz,.vasp,.poscar,.cif,.pdb,.sdf,.mol,.txt,*" />
+  <div id="popup-layer"></div>
+  <div id="modal-root"></div>
+  <div id="toasts"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
