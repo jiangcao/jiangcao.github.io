@@ -6,6 +6,7 @@ import { MATERIAL_MAP, isSemiconductor, registerMaterials, removeMaterials, load
 import { parseMaterialDb } from './materialDb.js';
 import { round } from './util.js';
 import { attachResize, attachRounding, isConformal } from './attach.js';
+import { normalizeStudy } from './study.js';
 
 const LS_KEY = 'nanostudio.model.v1';
 
@@ -50,12 +51,15 @@ function normalizeModel(m) {
       method: m.mesh?.method === 'structured' ? 'structured' : 'graded',
     },
     nextId: Math.max(maxId, parts.length, m.nextId | 0),
+    study: normalizeStudy(m.study),
   };
 }
 
 export class Store {
   constructor() {
     this.handlers = {};
+    this.results = null;
+    this.cutMesh = null;
     loadLibrary(); // custom materials first: the saved model may use them
     onMaterialsChange(() => { if (this.model) this.saveLocal(); this.emit('materials'); });
     this.model = this.loadLocal() || makeModel('finfet');
@@ -237,6 +241,31 @@ export class Store {
   setView(patch) {
     Object.assign(this.view, patch);
     this.emit('view', patch);
+  }
+
+  // ------------------------------------------------------------ Schrödinger–Poisson study
+  /** Change study settings (saved with the model; not part of the undo history). */
+  get study() {
+    if (!this.model.study) this.model.study = normalizeStudy(null);
+    return this.model.study;
+  }
+
+  setStudy(patch) {
+    this.model.study = normalizeStudy({ ...this.study, ...patch });
+    this.saveLocal();
+    this.emit('study');
+  }
+
+  /** Triangle mesh of the solver's cross-section (cutmesh.js), or null; kept in memory only. */
+  setCutMesh(m) {
+    this.cutMesh = m;
+    this.emit('cutmesh');
+  }
+
+  /** Solver results ({result, model, seconds}) or null; kept in memory only. */
+  setResults(r) {
+    this.results = r;
+    this.emit('results');
   }
 
   // ------------------------------------------------------------ editing

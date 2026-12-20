@@ -20,11 +20,11 @@ import Constrainautor from 'https://cdn.jsdelivr.net/npm/@kninnug/constrainautor
 // A piece is { line: [x0, y0, x1, y1] } or { arc: [cx, cy, r, a0, a1] } (a1 < a0: clockwise).
 // A loop is a closed chain of pieces, each starting where the previous one ends.
 
-const pieceLength = (p) => (p.line
+export const pieceLength = (p) => (p.line
   ? Math.hypot(p.line[2] - p.line[0], p.line[3] - p.line[1])
   : p.arc[2] * Math.abs(p.arc[4] - p.arc[3]));
 
-function pieceAt(p, t) {
+export function pieceAt(p, t) {
   if (p.line) {
     const [x0, y0, x1, y1] = p.line;
     return [x0 + (x1 - x0) * t, y0 + (y1 - y0) * t];
@@ -122,8 +122,9 @@ function discretizeLoop(pieces, h, cf, G) {
  * both propagated from the boundary with a two-pass chamfer sweep (O(cells)), plus a
  * band index of the boundary edges for exact inside tests.
  */
-class Region {
-  constructor(B, bsize, segs, h, g) {
+export class Region {
+  /** capAt(x, y): optional local upper bound on the element size (applied before grading). */
+  constructor(B, bsize, segs, h, g, capAt = null) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const [x, y] of B) {
       if (x < minX) minX = x; if (x > maxX) maxX = x;
@@ -153,6 +154,15 @@ class Region {
         const dv = Math.hypot(this.ox + cx * d - x, this.oy + cy * d - y);
         if (sv + g * dv < size[c]) size[c] = sv + g * dv;
         if (dv < dist[c]) dist[c] = dv;
+      }
+    }
+    if (capAt) {
+      for (let y = 0; y < ny; y++) {
+        for (let x = 0; x < nx; x++) {
+          const c = y * nx + x;
+          const cap = capAt(this.ox + x * d, this.oy + y * d);
+          if (cap < size[c]) size[c] = cap;
+        }
       }
     }
     // chamfer sweeps (forward, then backward) with 8 neighbours
@@ -225,7 +235,7 @@ class Region {
   }
 }
 
-const triQuality = (P, a, b, c) => {
+export const triQuality = (P, a, b, c) => {
   const ax = P[2 * a], ay = P[2 * a + 1];
   const ux = P[2 * b] - ax, uy = P[2 * b + 1] - ay;
   const vx = P[2 * c] - ax, vy = P[2 * c + 1] - ay;

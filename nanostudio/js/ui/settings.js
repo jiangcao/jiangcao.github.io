@@ -9,6 +9,7 @@ import { previewSvg } from './sketcher.js';
 import { TEMPLATES } from '../templates.js';
 import { SIZE_PRESETS, elementSize, sweepLayers, meshSettings } from '../mesher.js';
 import { displayColor, dopingColor, qualityColor } from '../colors.js';
+import { CARRIERS, ELECTRON_MODELS, HOLE_MODELS, ORIENTATIONS, sweepVoltages, semiconductorSize } from '../study.js';
 
 const DOPING_LABEL = { n: 'n-type (donors)', p: 'p-type (acceptors)', i: 'Intrinsic' };
 
@@ -21,7 +22,7 @@ export class Settings {
     this.closed = new Set();
     this.pending = false;
     const rr = () => this.schedule();
-    for (const evt of ['model', 'tree', 'selection', 'mesh', 'materials']) store.on(evt, rr);
+    for (const evt of ['model', 'tree', 'selection', 'mesh', 'materials', 'study', 'results']) store.on(evt, rr);
     store.on('view', (p) => { if ('meshColor' in p || 'colorBy' in p || 'attach' in p || 'isolate' in p) rr(); });
     store.on('livemove', (m) => this.liveMove(m));
     this.render();
@@ -168,6 +169,9 @@ export class Settings {
     else if (node === 'mesh-size') content = this.meshSizeView();
     else if (node === 'mesh-swept') content = this.sweptView();
     else if (node === 'script') content = this.scriptView();
+    else if (node === 'study') content = this.studyView();
+    else if (node === 'study-sp') content = this.spView();
+    else if (node === 'results') content = this.resultsView();
     else content = this.geomView();
     this.el.replaceChildren(...content.filter(Boolean));
     this.el.scrollTop = this.lastNode === node ? scroll : 0;
@@ -606,6 +610,150 @@ export class Settings {
         h('p', { class: 'note' }, `Presets scale with the device diagonal (${fmtNum(round(diag, 1))} nm). Curved surfaces always get at least the listed number of element edges per quarter turn, however small their radius, so rounded corners stay round.`)),
       h('div', { class: 'btn-row pad' },
         this.btn('Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' })),
+    ];
+  }
+
+  // ------------------------------------------------------------ Schrödinger–Poisson study
+
+  solverCallout() {
+    const solver = this.actions.solver?.();
+    const st = solver?.status;
+    if (st) {
+      return h('div', { class: 'callout ok' }, h('b', null, 'Solver connected. '),
+        `nanosolve ${st.version} with JAX ${st.jax} on ${st.host || 'this computer'} (${solver.base}).`);
+    }
+    return h('div', { class: 'callout warn' }, h('b', null, 'Solver not connected. '), solver?.problem || '',
+      ' ', this.btn('Check again', () => solver?.connect(), { cls: 'link' }));
+  }
+
+  /** Where the solver runs: this computer, or a server reached through an SSH tunnel. */
+  serverSection() {
+    const solver = this.actions.solver?.();
+    if (!solver) return null;
+    const cfg = solver.config;
+    const text = (value, placeholder, fkey, type = 'text') => h('input', {
+      class: 'inp', type, value, placeholder, spellcheck: 'false', autocomplete: 'off', 'data-fkey': fkey,
+    });
+    const url = text(cfg.url, 'automatic: this computer', 'srv-url');
+    const tok = text(cfg.token, 'none', 'srv-token', 'password');
+    const apply = () => solver.configure({ url: url.value.trim(), token: tok.value.trim() });
+    for (const el of [url, tok]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') apply(); });
+    return this.sec('Solver Server',
+      this.field('Address', url),
+      this.field('Access token', tok),
+      h('div', { class: 'btn-row' }, this.btn('Connect', apply, { icon: 'server' }),
+        cfg.url ? this.btn('Use this computer', () => { url.value = ''; tok.value = ''; apply(); }) : null),
+      h('p', { class: 'note' }, 'To compute on a group server, start the solver there and open an SSH tunnel '
+        + '(./remote.sh start, then ./remote.sh tunnel), enter http://127.0.0.1:18766 and the token it printed. '
+        + 'The address and token stay in this browser; they are not saved with the model.'));
+  }
+
+  studyView() {
+    const s = this.store;
+    const st = s.study;
+    const solver = this.actions.solver?.();
+    const V = sweepVoltages(st);
+    return [
+      this.head(ICONS.study, 'Study 1', 'Stationary Schrödinger–Poisson on a cross-section'),
+      h('div', { class: 'btn-row pad' },
+        this.btn(solver?.busy ? 'Computing…' : 'Compute', () => this.actions.compute(), { icon: 'compute', cls: 'primary', disabled: solver?.busy }),
+        this.btn('Results', () => this.actions.showResults(), { icon: 'results', disabled: !s.results })),
+      h('div', { class: 'pad' }, this.solverCallout()),
+      this.serverSection(),
+      this.sec('Study Steps', this.table(null, [
+        h('tr', { class: 'clickable', onclick: () => s.setTreeNode('study-sp') },
+          h('td', null, 'Schrödinger–Poisson'),
+          h('td', null, V ? `V_g sweep ${V[0]} → ${V[V.length - 1]} V (${V.length} points)` : `V_g = ${st.vg} V`)),
+      ])),
+      h('div', { class: 'pad' }, h('div', { class: 'callout' },
+        'The solver cuts the device at a plane across the channel and treats it as a long wire: '
+        + 'it finds the quantised subbands of the cross-section with an effective-mass or k·p Hamiltonian, '
+        + 'fills them with carriers at the Fermi level of the source and drain, and solves Poisson’s equation '
+        + 'for the gate voltage, repeating until the potential stops changing.')),
+    ];
+  }
+
+  spView() {
+    const s = this.store;
+    const st = s.study;
+    const set = (k) => (v) => s.setStudy({ [k]: v });
+    const autoNum = (key, unit, label, hint) => this.field(label, h('div', { class: 'autonum' },
+      this.seg([['auto', 'Auto'], ['set', 'Set']], st[key] === 'auto' ? 'auto' : 'set',
+        (m) => s.setStudy({ [key]: m === 'auto' ? 'auto' : (key === 'cut' ? 0 : key === 'hq' ? semiconductorSize(st) : 12) })),
+      st[key] === 'auto' ? h('span', { class: 'auto-hint' }, hint) : this.num(st[key], set(key), `sp-${key}`)), unit);
+    const sel = (options, value, onPick) => h('select', { class: 'inp', onchange: (e) => onPick(e.target.value) },
+      options.map(([k, l]) => h('option', { value: k, selected: k === value }, l)));
+    const showE = st.carriers !== 'hole';
+    const showH = st.carriers !== 'electron';
+    return [
+      this.head(ICONS.compute, 'Schrödinger–Poisson', 'Effective-mass and k·p subbands, self-consistent with Poisson'),
+      h('div', { class: 'btn-row pad' },
+        this.btn('Compute', () => this.actions.compute(), { icon: 'compute', cls: 'primary', disabled: this.actions.solver?.()?.busy })),
+      this.sec('Cross-section',
+        autoNum('cut', 'nm', 'Position x', 'through the channel'),
+        h('p', { class: 'note' }, 'The plane x = const across the transport direction where the device is cut. Carriers move freely along x.')),
+      this.sec('Bias',
+        this.field('Sweep', this.seg([['off', 'Single point'], ['on', 'Gate sweep']], st.sweep ? 'on' : 'off', (v) => s.setStudy({ sweep: v === 'on' }))),
+        st.sweep ? this.field('From V_g', this.num(st.vgStart, set('vgStart'), 'sp-vg0'), 'V') : null,
+        this.field(st.sweep ? 'To V_g' : 'Gate voltage', this.num(st.vg, set('vg'), 'sp-vg'), 'V'),
+        st.sweep ? this.field('Points', this.num(st.vgSteps, set('vgSteps'), 'sp-n')) : null,
+        h('p', { class: 'note' }, 'Every metal part is a gate at V_g; source and drain are grounded (E_F = 0).')),
+      this.sec('Band Structure',
+        this.field('Carriers', this.seg(CARRIERS, st.carriers, set('carriers'))),
+        showE ? this.field('Electrons', sel(ELECTRON_MODELS, st.electronModel, set('electronModel'))) : null,
+        showH ? this.field('Holes', sel(HOLE_MODELS, st.holeModel, set('holeModel'))) : null,
+        this.field('Crystal', sel(ORIENTATIONS.map(([k, l]) => [k, l]), st.orientation, set('orientation'))),
+        h('p', { class: 'note' }, 'Effective mass: ellipsoidal valleys (Si Δ, Ge L, III–V Γ). Luttinger–Kohn: heavy, light (and split-off) holes. '
+          + '8-band Kane: conduction and valence bands coupled, for narrow-gap III–V. Parameters come from the material library; a database file can add its own (me, ml, mt, gamma1–3, delta_so, ep).')),
+      this.sec('Physics',
+        this.field('Temperature', this.num(st.temperature, set('temperature'), 'sp-T'), 'K'),
+        this.field('Oxide penetration', this.num(st.penetration, set('penetration'), 'sp-pen'), 'nm'),
+        h('p', { class: 'note' }, 'With penetration 0 the wavefunctions vanish at the semiconductor surface (hard walls). '
+          + 'A positive value lets them leak into that much of the surrounding dielectric.')),
+      this.sec('Mesh',
+        autoNum('hq', 'nm', 'Semiconductor size', `${semiconductorSize({ ...st, hq: 'auto' })} nm`),
+        autoNum('states', '', 'Subbands', '8 per valley (k·p: 16), more as needed'),
+        h('div', { class: 'btn-row' }, this.btn('Show Mesh', () => this.actions.previewCut(), { icon: 'mesh' })),
+        h('p', { class: 'note' }, 'The solver works on a triangle mesh of the cut, built with the settings of Mesh 1 '
+          + '(element size, curvature factor, growth rate, relaxation) and refined to the size above in the semiconductors '
+          + 'and to three elements across thin layers. Each triangle has one material, so band offsets and mass changes at '
+          + 'interfaces are exact (control-volume finite elements).')),
+    ];
+  }
+
+  resultsView() {
+    const s = this.store;
+    const r = s.results?.result;
+    if (!r) {
+      return [this.head(ICONS.results, 'Results', 'No results yet'),
+        h('div', { class: 'pad' }, h('div', { class: 'callout' }, 'Press Compute (Study tab) to solve the Schrödinger–Poisson study.'))];
+    }
+    const p = r.points[r.points.length - 1];
+    const d = r.device;
+    const rows = [];
+    for (const [c, sb] of Object.entries(p.subbands)) {
+      for (const v of sb.valleys) {
+        v.E.slice(0, 6).forEach((E, n) => rows.push(h('tr', null,
+          h('td', null, c === 'electron' ? 'e' : 'h'), h('td', null, v.name), h('td', { class: 'n' }, n + 1),
+          h('td', { class: 'n' }, (E * 1000).toFixed(1)),
+          h('td', { class: 'n' }, v.mass ? v.mass[n].toFixed(3) : '—'))));
+      }
+    }
+    return [
+      this.head(ICONS.results, 'Results', `x = ${fmtNum(d.x)} nm, ${p.converged ? 'converged' : 'not converged'}`),
+      h('div', { class: 'btn-row pad' }, this.btn('Show Plots', () => this.actions.showResults(), { icon: 'results', cls: 'primary' })),
+      this.sec('Solution', this.table(null, [
+        ['Gate voltage', `${p.gate_voltage} V`],
+        ...Object.entries(p.line_density).map(([c, v]) => [c === 'electron' ? 'Electrons per length' : 'Holes per length', `${fmtNum(v)} nm⁻¹`]),
+        ['Iterations', `${p.iterations}${p.converged ? '' : ' (not converged)'}`],
+        ['Grid', `${d.y.length} × ${d.z.length} nodes, h = ${fmtNum(d.h[0])} nm`],
+        ...Object.entries(d.unknowns).map(([c, n]) => [`Unknowns (${c}s)`, fmtInt(n)]),
+        ['Temperature', `${d.temperature} K`],
+        ['Solve time', `${p.seconds} s`],
+      ].map(([a, b]) => h('tr', null, h('td', null, a), h('td', null, b))))),
+      this.sec('Subbands at kₓ = 0', this.table(['', 'Valley / model', '#', 'E − E_F (meV)', 'm* (m₀)'], rows, 'subbands')),
+      p.converged ? null : h('div', { class: 'pad' }, h('div', { class: 'callout warn' },
+        'The self-consistent loop did not converge. Try a smaller voltage step (a sweep), a coarser grid, or fewer subbands.')),
     ];
   }
 

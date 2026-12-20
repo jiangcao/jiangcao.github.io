@@ -2,7 +2,7 @@
 import { $, h, download, fmtInt, fmtNum, timeStamp, round } from './util.js';
 import { Store } from './store.js';
 import { Viewport } from './viewport.js';
-import { SIZE_PRESETS } from './mesher.js';
+import { SIZE_PRESETS, meshSettings } from './mesher.js';
 import { MeshClient } from './meshClient.js';
 import { PyClient } from './pyClient.js';
 import { PythonPanel, EXAMPLES } from './ui/pythonPanel.js';
@@ -17,6 +17,9 @@ import { Tree } from './ui/tree.js';
 import { Settings } from './ui/settings.js';
 import { Overlays } from './ui/overlays.js';
 import { showMenu, closeMenu } from './ui/menu.js';
+import { SolverClient, solveRequest, semiconductorSize } from './study.js';
+import { defaultCut } from './cutmesh.js';
+import { ResultsPanel } from './ui/resultsPanel.js';
 
 const store = new Store();
 let viewport = null;
@@ -45,17 +48,98 @@ function showBottom(tab) {
   for (const b of document.querySelectorAll('.ptab')) b.classList.toggle('active', b.dataset.tab === tab);
   $('#messages').hidden = tab !== 'messages';
   $('#python').hidden = tab !== 'python';
+  $('#results').hidden = tab !== 'results';
+  if (tab !== 'results') resultsPanel?.toggleMax(false);
   $('#messages-tools').hidden = tab !== 'messages';
   const center = $('#center');
   const cur = parseFloat(getComputedStyle(center).getPropertyValue('--h-messages')) || 132;
-  if (tab === 'python' && cur < 300) {
-    center.dataset.prevHeight = cur;
-    center.style.setProperty('--h-messages', '340px');
+  const want = tab === 'results' ? Math.round(center.clientHeight * 0.62) : 340;
+  if ((tab === 'python' || tab === 'results') && cur < want) {
+    if (!center.dataset.prevHeight) center.dataset.prevHeight = cur;
+    center.style.setProperty('--h-messages', `${want}px`);
   } else if (tab === 'messages' && center.dataset.prevHeight) {
     center.style.setProperty('--h-messages', center.dataset.prevHeight + 'px');
     delete center.dataset.prevHeight;
   }
   if (tab === 'python') pythonPanel.editor.focus();
+  if (tab === 'results') resultsPanel?.draw();
+}
+
+// ---------------------------------------------------------------- Schrödinger–Poisson study
+
+const solver = new SolverClient();
+let resultsPanel = null;
+
+let cutKey = null;
+
+/** The conforming triangle mesh of the cut, built with Mesh 1's settings (cached). */
+async function cutMesh(model) {
+  const st = store.study;
+  const s = meshSettings(store.model);
+  const x0 = st.cut === 'auto' ? defaultCut(model.parts) : st.cut;
+  const semiParts = model.parts.filter((p) => MATERIAL_MAP[p.material]?.category === 'semiconductor').map((p) => p.id);
+  const opts = { h: s.h, cf: s.cf, growth: s.growth, relax: s.relax, hq: semiconductorSize(st), semiParts };
+  const key = JSON.stringify([model.parts, x0, opts]);
+  if (store.cutMesh && key === cutKey) return store.cutMesh;
+  store.log(`Meshing the cross-section at x = ${round(x0, 3)} nm (Mesh 1 settings, ${opts.hq} nm in the semiconductors)…`, 'info', 'cutmesh');
+  const t0 = performance.now();
+  const mesh = await meshClient.cut(model, x0, opts);
+  cutKey = key;
+  store.setCutMesh(mesh);
+  store.log(`Cross-section mesh: ${fmtInt(mesh.nv)} vertices, ${fmtInt(mesh.nt)} triangles, worst quality ${mesh.qmin.toFixed(2)}`
+    + ` (${((performance.now() - t0) / 1000).toFixed(1)} s).`, 'ok', 'cutmesh');
+  return mesh;
+}
+
+async function previewCut() {
+  try {
+    await cutMesh(store.exportModel());
+    showBottom('results');
+  } catch (err) {
+    store.log(`Could not mesh the cross-section: ${err.message}`, 'error');
+  }
+}
+
+async function compute() {
+  if (solver.busy) return;
+  const model = store.exportModel();
+  if (!model.parts.some((p) => MATERIAL_MAP[p.material]?.category === 'semiconductor')) {
+    store.log('The model has no semiconductor, so there is nothing for the Schrödinger–Poisson solver to do.', 'error');
+    return;
+  }
+  showBottom('results');
+  let mesh;
+  try {
+    mesh = await cutMesh(model);
+  } catch (err) {
+    store.log(`Could not mesh the cross-section: ${err.message}`, 'error');
+    return;
+  }
+  store.log('Schrödinger–Poisson: sending the model and its cross-section mesh to the solver…');
+  resultsPanel?.setBusy(true);
+  const off = solver.on((e) => {
+    if (e.type === 'log') for (const line of e.lines) store.log(`  ${line.trim()}`);
+    else if (e.type === 'done') {
+      off();
+      resultsPanel?.setBusy(false);
+      store.setResults({ result: e.result, model });
+      const last = e.result.points[e.result.points.length - 1];
+      store.log(`Schrödinger–Poisson finished in ${e.seconds.toFixed(1)} s`
+        + (last.converged ? '.' : ' but did NOT converge; see Messages.'), last.converged ? 'ok' : 'warn');
+    } else if (e.type === 'error' || e.type === 'cancelled') {
+      off();
+      resultsPanel?.setBusy(false);
+      store.log(e.type === 'cancelled' ? 'Schrödinger–Poisson study stopped.' : `Schrödinger–Poisson failed: ${e.error}`,
+        e.type === 'cancelled' ? 'warn' : 'error');
+    }
+  });
+  try {
+    await solver.solve(solveRequest(model, store.study, mesh));
+  } catch (err) {
+    off();
+    resultsPanel?.setBusy(false);
+    store.log(err.message, 'error');
+  }
 }
 
 let meshing = false;
@@ -247,6 +331,13 @@ const defs = {
     },
     active: () => store.view.attach,
   },
+  // study
+  compute: { label: 'Compute', icon: 'compute', title: 'Solve the Schrödinger–Poisson study on the local solver', run: compute },
+  stopSolve: { label: 'Stop', icon: 'stop', title: 'Stop the running study', run: () => solver.cancel(), enabled: () => solver.busy },
+  previewCut: { label: 'Mesh Cut', icon: 'mesh', title: 'Build and show the triangle mesh of the cross-section the solver uses', run: previewCut },
+  studySettings: { label: 'Study Settings', icon: 'study', title: 'Bias, band models and grid', run: () => store.setTreeNode('study-sp') },
+  showResults: { label: 'Results', icon: 'results', title: 'Show the results', run: () => { store.setTreeNode('results'); showBottom('results'); } },
+  solverStatus: { label: 'Solver', icon: 'server', title: 'Check the connection to the local solver (uv run serve.py)', run: () => solver.connect(), active: () => !!solver.status },
   pyRun: { label: 'Run', icon: 'run', title: 'Run the workflow script (Ctrl/⌘ Enter in the editor)', run: () => { showBottom('python'); pythonPanel.run(); } },
   pyStop: { label: 'Stop', icon: 'stop', title: 'Stop the running script', run: () => pythonPanel.stop() },
   pyNew: { label: 'New Script', icon: 'newDoc', title: 'Start a new workflow script', run: () => { showBottom('python'); pythonPanel.newScript(); } },
@@ -400,6 +491,13 @@ const tabs = [
     ],
   },
   {
+    id: 'study', label: 'Study', groups: [
+      { label: 'Compute', items: ['compute', 'stopSolve'] },
+      { label: 'Setup', items: ['studySettings', 'previewCut', 'solverStatus'] },
+      { label: 'Results', items: ['showResults'] },
+    ],
+  },
+  {
     id: 'view', label: 'View', groups: [
       { label: 'Camera', items: ['zoomExtents', ['viewIso', 'viewFront'], ['viewTop', 'viewSide'], 'perspective'] },
       { label: 'Display', items: [['edges', 'wireframe', 'transparency'], ['grid', 'colorBy']] },
@@ -416,6 +514,10 @@ const actions = {
   editProfile: (id) => sketcher.open(id),
   showBottom: (t) => showBottom(t),
   python: () => pythonPanel,
+  solver: () => solver,
+  compute,
+  previewCut,
+  showResults: () => { store.setTreeNode('results'); showBottom('results'); },
   loadMaterialDb, exportMaterialDb,
   focusPart: (id) => viewport.focusPart(id),
 };
@@ -446,6 +548,7 @@ store.on('tree', () => {
   const n = store.treeNode;
   if (n === 'mesh' || n.startsWith('mesh-')) ribbon.show('mesh');
   else if (n === 'script') ribbon.show('python');
+  else if (n === 'study' || n === 'study-sp' || n === 'results') ribbon.show('study');
   else if (n === 'materials' || n.startsWith('mat:')) ribbon.show('materials');
 });
 
@@ -466,6 +569,19 @@ pythonPanel = new PythonPanel($('#python'), {
       + (mesh ? ` and a mesh of ${fmtInt(mesh.stats.tets)} tetrahedra` : '') + '. Undo (Ctrl/⌘ Z) restores the previous model.', 'ok');
     if (mesh) store.setTreeNode('mesh');
   },
+});
+
+resultsPanel = new ResultsPanel($('#results'), { store, compute, stop: () => solver.cancel() });
+// a changed model makes the cross-section mesh preview stale
+store.on('model', () => { if (store.cutMesh) store.setCutMesh(null); });
+solver.on((e) => {
+  if (['status', 'started', 'done', 'error', 'cancelled'].includes(e.type)) {
+    ribbon.render();
+    store.emit('study');
+  }
+});
+solver.connect().then((st) => {
+  if (st) store.log(`Connected to the Schrödinger–Poisson solver on ${st.host || 'this computer'} (nanosolve ${st.version}, JAX ${st.jax}).`, 'ok');
 });
 
 const msgEl = $('#messages');

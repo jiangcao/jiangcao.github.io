@@ -3,6 +3,7 @@
 // only moved) are not remeshed. Results come back as transferable typed arrays (no copying).
 import { meshParts, sweepLayers } from './mesher.js';
 import { section2d, sectionKey, sweepLength } from './section.js';
+import { meshCut } from './cutmesh.js';
 
 const sections = new Map();
 
@@ -27,6 +28,12 @@ self.onmessage = (e) => {
       });
       if (sections.size > 400) sections.clear();
       self.postMessage({ id, type: 'planned', counts, time: performance.now() - t0, reused });
+    } else if (type === 'cut') {
+      // Triangle mesh of the cross-section x = x0, for the Schrödinger–Poisson solver.
+      const { model, x0, opts } = e.data;
+      const semi = new Set(opts.semiParts || []);
+      const m = meshCut(model, x0, { ...opts, isSemi: (part) => semi.has(part.id) });
+      self.postMessage({ id, type: 'cut', mesh: m });
     } else if (type === 'mesh') {
       // Phase 2: sweep, quality and face neighbours.
       const { domains, timing } = meshParts(parts, s, { sections, progress });

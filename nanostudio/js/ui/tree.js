@@ -11,7 +11,7 @@ export class Tree {
     this.collapsed = new Set();
     this.renaming = null;
     const rr = () => this.render();
-    for (const evt of ['model', 'tree', 'selection', 'mesh', 'materials']) store.on(evt, rr);
+    for (const evt of ['model', 'tree', 'selection', 'mesh', 'materials', 'study', 'results']) store.on(evt, rr);
     store.on('view', (p) => { if ('isolate' in p) rr(); });
     this.render();
   }
@@ -36,6 +36,10 @@ export class Tree {
     add('mesh', 'Mesh 1', ICONS.mesh, 2, { kids: true, badge: s.mesh ? null : 'not built' });
     add('mesh-size', 'Size', ICONS.size, 3);
     add('mesh-swept', 'Swept Tetrahedral 1', ICONS.tetra, 3);
+    const solver = this.actions.solver?.();
+    add('study', 'Study 1', ICONS.study, 1, { kids: true, badge: solver?.busy ? 'running' : null });
+    add('study-sp', 'Schrödinger–Poisson', ICONS.compute, 2, { tag: 'sp' });
+    add('results', 'Results', ICONS.results, 1, { badge: s.results ? null : 'none' });
     add('script', 'Python Workflow', ICONS.python, 1, { tag: 'py' });
     return out;
   }

@@ -55,6 +55,27 @@ export class MeshClient {
     });
   }
 
+  /**
+   * Conforming triangle mesh of the cut x = x0 (cutmesh.js), built in a worker.
+   * opts: { h, cf, growth, relax, hq, semiParts: [part ids] }.
+   */
+  async cut(model, x0, opts) {
+    const plain = { parts: model.parts.map((p) => ({ ...p })) };
+    if (!this.workersFailed) {
+      try {
+        const w = this.startPool()[0];
+        const res = await this.call(w, { type: 'cut', model: plain, x0, opts }, () => {});
+        return res.mesh;
+      } catch (err) {
+        if (!err.workerFailure) throw err;
+        this.workersFailed = true;
+      }
+    }
+    const { meshCut } = await import('./cutmesh.js');
+    const semi = new Set(opts.semiParts || []);
+    return meshCut(plain, x0, { ...opts, isSemi: (part) => semi.has(part.id) });
+  }
+
   /** Stop a running build. */
   cancel() {
     if (this.pool) this.pool.forEach((w) => w.terminate());

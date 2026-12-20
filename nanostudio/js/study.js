@@ -1,0 +1,237 @@
+// Schrödinger–Poisson study: settings stored with the model, and the client for the local
+// solver server (serve.py, Python package nanosolve).
+import { MATERIAL_MAP } from './materials.js';
+
+export const CARRIERS = [['electron', 'Electrons'], ['hole', 'Holes'], ['both', 'Both']];
+export const ELECTRON_MODELS = [['effective_mass', 'Effective mass'], ['kane8', '8-band Kane']];
+export const HOLE_MODELS = [['effective_mass', 'Effective mass'], ['lk4', 'Luttinger–Kohn 4-band'],
+  ['lk6', 'Luttinger–Kohn 6-band'], ['kane8', '8-band Kane']];
+export const ORIENTATIONS = [
+  ['100', 'x ∥ [100], z ∥ [001]', { x: [1, 0, 0], z: [0, 0, 1] }],
+  ['110', 'x ∥ [110], z ∥ [001]', { x: [1, 1, 0], z: [0, 0, 1] }],
+  ['111', 'x ∥ [111], z ∥ [1-10]', { x: [1, 1, 1], z: [1, -1, 0] }],
+];
+
+export const STUDY_DEFAULTS = {
+  cut: 'auto',          // 'auto' (through the channel) or a number: x position of the cross-section
+  vg: 0.5,              // gate voltage
+  sweep: false,         // solve a gate-voltage sweep from vgStart to vg
+  vgStart: 0,
+  vgSteps: 6,
+  carriers: 'electron',
+  electronModel: 'effective_mass',
+  holeModel: 'lk6',
+  orientation: '100',
+  temperature: 300,
+  hq: 'auto',           // largest element in the semiconductors (nm), or 'auto'
+  states: 'auto',
+  penetration: 0,       // nm of dielectric included in the quantum region
+};
+
+const num = (v, d, lo = -Infinity, hi = Infinity) => (Number.isFinite(+v) && +v >= lo && +v <= hi ? +v : d);
+
+export function normalizeStudy(s) {
+  const d = STUDY_DEFAULTS;
+  s = s && typeof s === 'object' ? s : {};
+  const pick = (v, list, def) => (list.some(([k]) => k === v) ? v : def);
+  return {
+    cut: s.cut === 'auto' || s.cut == null ? 'auto' : num(s.cut, 'auto'),
+    vg: num(s.vg, d.vg, -10, 10),
+    sweep: !!s.sweep,
+    vgStart: num(s.vgStart, d.vgStart, -10, 10),
+    vgSteps: Math.round(num(s.vgSteps, d.vgSteps, 2, 41)),
+    carriers: pick(s.carriers, CARRIERS, d.carriers),
+    electronModel: pick(s.electronModel, ELECTRON_MODELS, d.electronModel),
+    holeModel: pick(s.holeModel, HOLE_MODELS, d.holeModel),
+    orientation: pick(s.orientation, ORIENTATIONS, d.orientation),
+    temperature: num(s.temperature, d.temperature, 1, 1000),
+    hq: (s.hq ?? s.h) === 'auto' || (s.hq ?? s.h) == null ? 'auto' : num(s.hq ?? s.h, 'auto', 0.05, 2),
+    states: s.states === 'auto' || s.states == null ? 'auto' : Math.round(num(s.states, 'auto', 1, 64)),
+    penetration: num(s.penetration, d.penetration, 0, 5),
+  };
+}
+
+export function sweepVoltages(s) {
+  if (!s.sweep) return null;
+  const n = s.vgSteps;
+  return Array.from({ length: n }, (_, i) => +(s.vgStart + ((s.vg - s.vgStart) * i) / (n - 1)).toFixed(6));
+}
+
+/** Largest element in the semiconductors (nm): k.p models need fewer, larger elements. */
+export function semiconductorSize(study) {
+  if (study.hq !== 'auto') return study.hq;
+  const kp = (study.carriers !== 'hole' && study.electronModel !== 'effective_mass')
+    || (study.carriers !== 'electron' && study.holeModel !== 'effective_mass');
+  return kp ? 0.45 : 0.3;
+}
+
+/** The request body for POST /api/solve (mesh: the cut mesh from meshClient.cut). */
+export function solveRequest(model, study, mesh) {
+  const used = new Set(model.parts.map((p) => p.material));
+  const materials = {};
+  for (const id of used) {
+    const m = MATERIAL_MAP[id];
+    if (m) materials[id] = { id, category: m.category, props: m.props || {}, extra: m.extra || {} };
+  }
+  const s = study;
+  return {
+    model,
+    materials,
+    settings: {
+      x: s.cut === 'auto' ? null : s.cut,
+      gate_voltage: s.vg,
+      sweep: sweepVoltages(s),
+      carriers: s.carriers,
+      electron_model: s.electronModel,
+      hole_model: s.holeModel,
+      orientation: ORIENTATIONS.find(([k]) => k === s.orientation)[2],
+      temperature: s.temperature,
+      states: s.states === 'auto' ? null : s.states,
+      penetration: s.penetration,
+    },
+    mesh: mesh ? {
+      x0: mesh.x0, pts: mesh.pts, tris: mesh.tris, part: mesh.part, parts: mesh.parts,
+      qmin: mesh.qmin, h: mesh.h, hq: mesh.hq,
+    } : undefined,
+  };
+}
+
+/** Decode a {shape, f32 | i32} array from the server into {shape, data: Float32Array | Int32Array}. */
+export function decodeArray(a) {
+  if (!a) return null;
+  const bin = atob(a.f32 ?? a.i32);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return { shape: a.shape, data: a.f32 != null ? new Float32Array(bytes.buffer) : new Int32Array(bytes.buffer) };
+}
+
+// ---------------------------------------------------------------- server connection
+
+const SERVER_KEY = 'nanostudio.solver.v1';
+
+/** Where the solver runs: {url: '' (automatic) or 'http://127.0.0.1:8766', token}. Kept in this browser only. */
+export function loadServerConfig() {
+  try {
+    const c = JSON.parse(localStorage.getItem(SERVER_KEY)) || {};
+    return { url: typeof c.url === 'string' ? c.url : '', token: typeof c.token === 'string' ? c.token : '' };
+  } catch {
+    return { url: '', token: '' };
+  }
+}
+
+function saveServerConfig(c) {
+  try { localStorage.setItem(SERVER_KEY, JSON.stringify(c)); } catch { /* storage unavailable */ }
+}
+
+const CANDIDATES = (cfg) => {
+  if (cfg.url) return [cfg.url.replace(/\/+$/, '')];
+  const own = location.protocol.startsWith('http') && /^(127\.0\.0\.1|localhost)$/.test(location.hostname)
+    ? [location.origin] : [];
+  return [...own, 'http://127.0.0.1:8765', 'http://localhost:8765'].filter((v, i, a) => a.indexOf(v) === i);
+};
+
+export class SolverClient {
+  constructor() {
+    this.config = loadServerConfig();
+    this.base = null;
+    this.status = null;    // /api/status reply when connected (and authorised)
+    this.problem = '';     // why the last connection attempt failed
+    this.job = null;
+    this.listeners = new Set();
+  }
+
+  on(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  emit(evt) { for (const fn of this.listeners) fn(evt); }
+
+  /** Change the server address / token and reconnect. */
+  async configure(patch) {
+    this.config = { ...this.config, ...patch };
+    saveServerConfig(this.config);
+    return this.connect();
+  }
+
+  headers(extra = {}) {
+    return this.config.token ? { ...extra, 'X-Solver-Token': this.config.token } : extra;
+  }
+
+  async connect() {
+    this.problem = '';
+    for (const base of CANDIDATES(this.config)) {
+      try {
+        const r = await fetch(`${base}/api/status`, { cache: 'no-store', headers: this.headers() });
+        if (!r.ok) continue;
+        const st = await r.json();
+        if (!st.ok) continue;
+        if (st.auth && !st.authorized) {
+          this.problem = this.config.token
+            ? `The solver at ${base} rejected the access token.`
+            : `The solver at ${base} needs an access token.`;
+          continue;
+        }
+        this.base = base;
+        this.status = st;
+        this.emit({ type: 'status' });
+        return st;
+      } catch { /* not running there */ }
+    }
+    if (!this.problem) {
+      this.problem = this.config.url
+        ? `No solver answers at ${this.config.url}. Is the server running and the SSH tunnel open?`
+        : 'No solver is running on this computer (uv run serve.py).';
+    }
+    this.base = null;
+    this.status = null;
+    this.emit({ type: 'status' });
+    return null;
+  }
+
+  get busy() { return !!this.job; }
+
+  /** Submit a study; calls emit({type:'log'|'done'|'error'|'cancelled'}) as it runs. */
+  async solve(body) {
+    if (!this.base && !(await this.connect())) throw new Error(this.problem);
+    const r = await fetch(`${this.base}/api/solve`, {
+      method: 'POST', headers: this.headers({ 'Content-Type': 'application/json' }), body: JSON.stringify(body),
+    });
+    const reply = await r.json();
+    if (!r.ok) throw new Error(reply.error || `server error ${r.status}`);
+    this.job = { id: reply.job, since: 0, started: performance.now() };
+    this.emit({ type: 'started', id: reply.job });
+    this.poll();
+    return reply.job;
+  }
+
+  async poll() {
+    const job = this.job;
+    if (!job) return;
+    let v;
+    try {
+      const r = await fetch(`${this.base}/api/jobs/${job.id}?since=${job.since}`, { cache: 'no-store', headers: this.headers() });
+      v = await r.json();
+    } catch (err) {
+      this.job = null;
+      this.emit({ type: 'error', error: `Lost the solver server (${err.message}).` });
+      return;
+    }
+    if (this.job !== job) return;
+    if (v.log?.length) {
+      job.since = v.log_size;
+      this.emit({ type: 'log', lines: v.log, progress: v.progress });
+    }
+    if (v.state === 'done' || v.state === 'error' || v.state === 'cancelled') {
+      this.job = null;
+      if (v.state === 'done') this.emit({ type: 'done', result: v.result, seconds: (performance.now() - job.started) / 1000 });
+      else if (v.state === 'error') this.emit({ type: 'error', error: v.error });
+      else this.emit({ type: 'cancelled' });
+      return;
+    }
+    setTimeout(() => this.poll(), 400);
+  }
+
+  async cancel() {
+    if (!this.job) return;
+    try {
+      await fetch(`${this.base}/api/jobs/${this.job.id}/cancel`, { method: 'POST', headers: this.headers({ 'Content-Type': 'application/json' }), body: '{}' });
+    } catch { /* the poll loop reports a lost server */ }
+  }
+}

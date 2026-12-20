@@ -446,3 +446,44 @@ table.dbtable td:nth-child(2) { color: var(--muted); font-size: 11.5px; }
 .sk-status { flex: 1; color: var(--muted); font-size: 12px; }
 .sk-good { color: var(--ok); font-weight: 600; }
 .sk-bad { color: var(--danger); font-weight: 600; }
+
+/* ------------------------------------------------------------ results panel (Schrödinger–Poisson) */
+.panel-body.results { display: flex; flex-direction: column; overflow: hidden; }
+.panel-body.results[hidden] { display: none; }
+.res-toolbar { gap: 4px; flex-wrap: wrap; row-gap: 3px; }
+.res-lab { color: var(--muted); font-size: 11.5px; margin-left: 6px; }
+.rsel { width: auto; height: 24px; padding: 0 4px; max-width: 240px; min-width: 70px; }
+.res-summary { flex: 1 1 100%; order: 10; margin-left: 2px; color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 4px; }
+.res-summary.warn { color: #9a5b00; }
+.res-empty { padding: 14px 16px; color: #33404f; line-height: 1.6; }
+.res-empty code, .callout code { font: 12px var(--mono); background: #eef2f7; padding: 1px 5px; border-radius: 4px; }
+.res-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 1fr); }
+.res-body[hidden] { display: none; }
+.res-map { position: relative; min-width: 0; min-height: 0; border-right: 1px solid #e6eaf0; }
+.res-side { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.res-plot { position: relative; flex: 1; min-height: 120px; display: flex; flex-direction: column; border-bottom: 1px solid #eef1f5; }
+.res-plot[hidden] { display: none; }
+.res-title { flex: none; font-size: 11px; font-weight: 650; letter-spacing: .3px; color: var(--muted); padding: 5px 10px 0; text-transform: uppercase; }
+.res-canvas { display: block; width: 100%; height: 100%; flex: 1; min-height: 0; }
+.res-map .res-canvas { position: absolute; inset: 0; }
+.viz-tip { position: absolute; z-index: 5; pointer-events: none; background: #fff; color: #1c2632; border: 1px solid #d5dce6; border-radius: 6px;
+  padding: 5px 8px; font-size: 11.5px; line-height: 1.45; box-shadow: 0 4px 14px rgba(20, 30, 45, .12); white-space: nowrap; }
+.viz-tip[hidden] { display: none; }
+.callout.ok { background: #effaf3; border-color: #c4e8d1; color: #1d5c37; }
+.btn.link { border: none; background: none; color: var(--accent-2); padding: 0; height: auto; text-decoration: underline; font: inherit; }
+.autonum { display: flex; align-items: center; gap: 6px; }
+.autonum .inp { width: 80px; }
+.auto-hint { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+table.subbands td:nth-child(2) { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.autonum .seg { flex: none; }
+.autonum .seg button { padding: 0 8px; }
+.center.results-max { grid-template-rows: 0 0 minmax(0, 1fr); }
+.center.results-max > .graphics-panel, .center.results-max > .hsplitter { visibility: hidden; overflow: hidden; }
+.pybtn.on { background: #e6effc; border-color: #c9daf4; }
+.res-body.narrow { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1.35fr) minmax(150px, 1fr); }
+.res-body.narrow .res-map { border-right: 0; border-bottom: 1px solid #e6eaf0; }
+.res-body.narrow .res-side { flex-direction: row; }
+.res-body.narrow .res-plot { min-width: 0; border-bottom: 0; border-right: 1px solid #eef1f5; }
+.res-body.preview, .res-body.preview.narrow { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.res-body.preview .res-side { display: none; }
+.res-body.preview .res-map { border: 0; }
