@@ -40,6 +40,10 @@ function normalizeModel(m) {
       preset: typeof m.mesh?.preset === 'string' ? m.mesh.preset : 'normal',
       custom: !!m.mesh?.custom,
       hmax: m.mesh?.hmax > 0 ? +m.mesh.hmax : 4,
+      cf: m.mesh?.cf > 0 ? +m.mesh.cf : 0.4,
+      growth: m.mesh?.growth > 1 ? +m.mesh.growth : 1.5,
+      relax: Number.isFinite(m.mesh?.relax) ? Math.max(0, Math.min(50, Math.round(m.mesh.relax))) : 8,
+      method: m.mesh?.method === 'structured' ? 'structured' : 'graded',
     },
     nextId: Math.max(maxId, parts.length, m.nextId | 0),
   };

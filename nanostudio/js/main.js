@@ -2,7 +2,8 @@
 import { $, h, download, fmtInt, fmtNum, timeStamp, round } from './util.js';
 import { Store } from './store.js';
 import { Viewport } from './viewport.js';
-import { meshModel, SIZE_PRESETS } from './mesher.js';
+import { SIZE_PRESETS } from './mesher.js';
+import { MeshClient } from './meshClient.js';
 import { MATERIALS, MATERIAL_MAP, CATEGORY_LABEL } from './materials.js';
 import { TEMPLATES } from './templates.js';
 import { PART_TYPES } from './geometry.js';
@@ -30,20 +31,33 @@ function assignToSelection(matId) {
   }
 }
 
+const meshClient = new MeshClient();
+let meshing = false;
+
 async function buildMesh() {
-  overlays.setBusy('Building mesh…');
-  await new Promise((r) => setTimeout(r, 40));
+  if (meshing) return;
+  meshing = true;
+  const before = JSON.stringify(store.model.parts);
+  overlays.setBusy('Building mesh…', () => meshClient.cancel());
   try {
-    const mesh = meshModel(store.model);
+    const mesh = await meshClient.build(store.model, (f, label) => overlays.setBusyProgress(f, label));
+    if (JSON.stringify(store.model.parts) !== before) {
+      store.log('The geometry changed while meshing. Build the mesh again to include the changes.', 'warn');
+      return;
+    }
     store.setMesh(mesh);
     const st = mesh.stats;
+    const where = st.workers ? `on ${st.workers} background worker${st.workers > 1 ? 's' : ''}` : 'on the page';
     store.log(
       `Mesh built: ${fmtInt(st.tets)} tetrahedra and ${fmtInt(st.vertices)} vertices in ${st.domains} domains `
-      + `(max. element size ${fmtNum(mesh.h)} nm, min. quality ${st.qmin.toFixed(2)}, ${st.time.toFixed(0)} ms).`, 'ok');
+      + `(max. element size ${fmtNum(mesh.h)} nm, min. quality ${st.qmin.toFixed(2)}). `
+      + `Built in ${st.time.toFixed(0)} ms ${where}`
+      + (st.reused ? `; ${st.reused} unchanged domain${st.reused > 1 ? 's' : ''} reused` : '') + '.', 'ok');
     store.setTreeNode('mesh');
   } catch (err) {
-    store.log(err.message, 'error');
+    store.log(err.message, err.cancelled ? 'warn' : 'error');
   } finally {
+    meshing = false;
     overlays.setBusy(null);
   }
 }

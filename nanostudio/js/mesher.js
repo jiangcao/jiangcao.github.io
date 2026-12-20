@@ -1,45 +1,63 @@
 // Swept tetrahedral mesher.
 //
 // Every domain is an extrusion, so it is meshed in three steps:
-//   1. triangulate the 2-D cross-section with the target element size,
+//   1. triangulate the 2-D cross-section (curved sections: graded remesh + relaxation,
+//      see mesh2d.js; straight-sided sections: structured grids),
 //   2. sweep the triangles along the extrusion axis into layers of prisms,
 //   3. split each prism into three tetrahedra. The split direction is chosen from the
 //      global vertex numbers (Dompierre et al., 1999), so neighbouring prisms always
 //      agree on the diagonal of the face they share and the mesh is conforming.
-import { crossSection, modelBox, boxDiagonal } from './geometry.js';
+// Everything here is linear in the number of elements and free of DOM / Three.js, so it
+// runs in Web Workers (mesh.worker.js) as well as on the page.
+import { modelBox, boxDiagonal } from './shapes.js';
+import { section2d, sectionKey, sweepLength, SECTION_DEFAULTS } from './section.js';
+import { frameOf } from './shapes.js';
 
 // f: maximum element size as a fraction of the device diagonal.
 // cf: curvature factor, the largest angle (radians) one element edge may turn along a curved
-//     boundary. It keeps small radii round even when the element size is large.
+//     boundary (element edge <= cf x radius). Keeps small radii round at large element sizes.
+// growth: maximum growth rate, how much bigger each element may be than its neighbour
+//     towards the interior (refinement near curvature fades out at this rate).
 export const SIZE_PRESETS = [
-  { key: 'xxfine', label: 'Extremely fine', f: 0.014, cf: 0.2 },
-  { key: 'xfine', label: 'Extra fine', f: 0.02, cf: 0.25 },
-  { key: 'finer', label: 'Finer', f: 0.028, cf: 0.3 },
-  { key: 'fine', label: 'Fine', f: 0.038, cf: 0.35 },
-  { key: 'normal', label: 'Normal', f: 0.05, cf: 0.4 },
-  { key: 'coarse', label: 'Coarse', f: 0.07, cf: 0.55 },
-  { key: 'coarser', label: 'Coarser', f: 0.1, cf: 0.6 },
-  { key: 'xcoarse', label: 'Extra coarse', f: 0.15, cf: 0.8 },
-  { key: 'xxcoarse', label: 'Extremely coarse', f: 0.22, cf: 1.0 },
+  { key: 'xxfine', label: 'Extremely fine', f: 0.014, cf: 0.2, growth: 1.3 },
+  { key: 'xfine', label: 'Extra fine', f: 0.02, cf: 0.25, growth: 1.35 },
+  { key: 'finer', label: 'Finer', f: 0.028, cf: 0.3, growth: 1.4 },
+  { key: 'fine', label: 'Fine', f: 0.038, cf: 0.35, growth: 1.45 },
+  { key: 'normal', label: 'Normal', f: 0.05, cf: 0.4, growth: 1.5 },
+  { key: 'coarse', label: 'Coarse', f: 0.07, cf: 0.55, growth: 1.55 },
+  { key: 'coarser', label: 'Coarser', f: 0.1, cf: 0.6, growth: 1.6 },
+  { key: 'xcoarse', label: 'Extra coarse', f: 0.15, cf: 0.8, growth: 1.85 },
+  { key: 'xxcoarse', label: 'Extremely coarse', f: 0.22, cf: 1.0, growth: 2 },
 ];
-
-/** Curvature factor for the model's mesh settings (custom sizes use Normal's). */
-export function curvatureFactor(model) {
-  if (model.mesh.custom) return 0.4;
-  return (SIZE_PRESETS.find((p) => p.key === model.mesh.preset) || SIZE_PRESETS[4]).cf;
-}
 
 export const MAX_TETS = 1_500_000;
 
-/** Maximum element size in nm for the model's current mesh settings. */
-export function elementSize(model) {
-  if (model.mesh.custom && model.mesh.hmax > 0) return model.mesh.hmax;
-  const preset = SIZE_PRESETS.find((p) => p.key === model.mesh.preset) || SIZE_PRESETS[4];
+const presetOf = (model) => SIZE_PRESETS.find((p) => p.key === model.mesh.preset) || SIZE_PRESETS[4];
+
+/** All mesh parameters for the model: { h, cf, growth, relax, method }. */
+export function meshSettings(model) {
+  const m = model.mesh;
+  const pr = presetOf(model);
   const diag = boxDiagonal(modelBox(model.parts.map((p) => ({ ...p, visible: true }))));
-  return +(diag * preset.f).toPrecision(3);
+  const custom = !!m.custom;
+  return {
+    h: custom && m.hmax > 0 ? m.hmax : +(diag * pr.f).toPrecision(3),
+    cf: custom && m.cf > 0 ? m.cf : pr.cf,
+    growth: custom && m.growth > 1 ? m.growth : pr.growth,
+    relax: Number.isFinite(m.relax) ? Math.max(0, Math.min(50, Math.round(m.relax))) : SECTION_DEFAULTS.relax,
+    method: m.method === 'structured' ? 'structured' : 'graded',
+  };
 }
 
+/** Maximum element size in nm for the model's current mesh settings. */
+export const elementSize = (model) => meshSettings(model).h;
+/** Curvature factor for the model's current mesh settings. */
+export const curvatureFactor = (model) => meshSettings(model).cf;
+
 export const sweepLayers = (L, h) => Math.max(1, Math.ceil(L / h - 1e-9));
+
+/** Identifies a domain's mesh: same key, same mesh (used to reuse unchanged domains). */
+export const domainKey = (part, s) => JSON.stringify([part.type, part.params, s]);
 
 // Rotations that bring the smallest vertex number of a prism to position 0.
 const ROT = [
@@ -83,13 +101,17 @@ function tetQuality(n, a, b, c, d) {
   return sum > 0 ? (12 * Math.cbrt(3 * vol) ** 2) / sum : 0;
 }
 
-function meshDomain(part, cs, h) {
-  const { pts, tris, L, frame, center } = cs;
+const HIST_BINS = 20;
+
+function sweepDomain(part, sec, h) {
+  const { pts, tris } = sec;
+  const L = sweepLength(part);
+  const { a, b, c } = frameOf(part);
+  const center = [part.params.cx, part.params.cy, part.params.cz];
   const N = pts.length / 2;
   const nt = tris.length / 3;
   const nz = sweepLayers(L, h);
   const nodes = new Float32Array(N * (nz + 1) * 3);
-  const { a, b, c } = frame;
   let o = 0;
   for (let k = 0; k <= nz; k++) {
     const zc = -L / 2 + (L * k) / nz;
@@ -113,55 +135,140 @@ function meshDomain(part, cs, h) {
       o = splitPrism(tets, o);
     }
   }
-  const nTets = tets.length / 4;
-  const quality = new Float32Array(nTets);
-  for (let t = 0; t < nTets; t++) {
-    quality[t] = tetQuality(nodes, tets[4 * t], tets[4 * t + 1], tets[4 * t + 2], tets[4 * t + 3]);
-  }
-  return { partId: part.id, nodes, tets, quality, nTets, nVerts: nodes.length / 3, layers: nz, sectionTris: nt };
+  return { nodes, tets, nz };
 }
 
-/** Mesh every domain of the model. Throws when the mesh would be too large. */
-export function meshModel(model) {
-  const t0 = performance.now();
-  const h = elementSize(model);
-  const cf = curvatureFactor(model);
-  const plans = model.parts.map((part) => ({ part, cs: crossSection(part, h, cf) }));
-  const estimate = plans.reduce((s, { cs }) => s + (cs.tris.length / 3) * sweepLayers(cs.L, h) * 3, 0);
+/**
+ * Neighbour of every tetrahedron face (-1 on the domain boundary). Faces are bucketed by
+ * their smallest vertex and matched within the bucket: linear time, no hash tables.
+ */
+export function tetAdjacency(tets, nTets, N) {
+  const nf = nTets * 4;
+  const fa = new Uint32Array(nf), fb = new Uint32Array(nf), fc = new Uint32Array(nf);
+  for (let t = 0; t < nTets; t++) {
+    const o = t * 4;
+    for (let f = 0; f < 4; f++) {
+      const F = FACES[f];
+      let x = tets[o + F[0]], y = tets[o + F[1]], z = tets[o + F[2]], s;
+      if (x > y) { s = x; x = y; y = s; }
+      if (y > z) { s = y; y = z; z = s; }
+      if (x > y) { s = x; x = y; y = s; }
+      fa[o + f] = x; fb[o + f] = y; fc[o + f] = z;
+    }
+  }
+  const start = new Uint32Array(N + 1);
+  for (let f = 0; f < nf; f++) start[fa[f] + 1]++;
+  for (let v = 0; v < N; v++) start[v + 1] += start[v];
+  const fill = start.slice(0, N);
+  const order = new Uint32Array(nf);
+  for (let f = 0; f < nf; f++) order[fill[fa[f]]++] = f;
+  const adj = new Int32Array(nf).fill(-1);
+  for (let v = 0; v < N; v++) {
+    for (let i = start[v]; i < start[v + 1]; i++) {
+      const f = order[i];
+      if (adj[f] !== -1) continue;
+      for (let j = i + 1; j < start[v + 1]; j++) {
+        const g = order[j];
+        if (adj[g] === -1 && fb[f] === fb[g] && fc[f] === fc[g]) {
+          adj[f] = g >> 2;
+          adj[g] = f >> 2;
+          break;
+        }
+      }
+    }
+  }
+  return adj;
+}
+
+/**
+ * Mesh a list of parts with settings s. sections: a Map cache of 2-D sections (shape -> mesh),
+ * shared between calls so identical cross-sections (stacked sheets, spacer pairs, a moved
+ * part) are meshed only once. progress(done, total, label) reports along the way.
+ * Returns { domains, timing }; each domain carries its nodes, tetrahedra, quality and
+ * face neighbours as typed arrays (transferable from a worker without copying).
+ */
+export function meshParts(parts, s, { sections = new Map(), progress = () => {} } = {}) {
+  const timing = { section: 0, sweep: 0, quality: 0, adjacency: 0, reusedSections: 0 };
+  // 1. cross-sections (cached by shape)
+  const secs = parts.map((part, i) => {
+    progress(i, parts.length * 2, `Cross-section: ${part.name}`);
+    const key = sectionKey(part, s.h, s);
+    let sec = sections.get(key);
+    if (sec) timing.reusedSections++;
+    else {
+      const t0 = performance.now();
+      sec = section2d(part, s.h, s);
+      timing.section += performance.now() - t0;
+      sections.set(key, sec);
+    }
+    return sec;
+  });
+  if (sections.size > 400) sections.clear();
+  // 2. size check before allocating anything big
+  const estimate = parts.reduce((sum, part, i) => sum + (secs[i].tris.length / 3) * sweepLayers(sweepLength(part), s.h) * 3, 0);
   if (estimate > MAX_TETS) {
     throw new Error(
       `This element size would create about ${Math.round(estimate).toLocaleString('en-US')} tetrahedra `
       + `(limit ${MAX_TETS.toLocaleString('en-US')}). Choose a coarser element size.`);
   }
-  const domains = plans.map(({ part, cs }) => meshDomain(part, cs, h));
+  // 3. sweep, quality, neighbours
+  const domains = parts.map((part, i) => {
+    progress(parts.length + i, parts.length * 2, `Sweeping: ${part.name}`);
+    const sec = secs[i];
+    let t0 = performance.now();
+    const { nodes, tets, nz } = sweepDomain(part, sec, s.h);
+    const nTets = tets.length / 4;
+    let t1 = performance.now();
+    timing.sweep += t1 - t0;
+    const quality = new Float32Array(nTets);
+    const hist = new Uint32Array(HIST_BINS);
+    let qmin = 1, qsum = 0;
+    for (let t = 0; t < nTets; t++) {
+      const q = tetQuality(nodes, tets[4 * t], tets[4 * t + 1], tets[4 * t + 2], tets[4 * t + 3]);
+      quality[t] = q;
+      qsum += q;
+      if (q < qmin) qmin = q;
+      hist[Math.min(HIST_BINS - 1, Math.floor(q * HIST_BINS))]++;
+    }
+    t0 = performance.now();
+    timing.quality += t0 - t1;
+    const adj = tetAdjacency(tets, nTets, nodes.length / 3);
+    timing.adjacency += performance.now() - t0;
+    return {
+      partId: part.id, nodes, tets, quality, adj, hist, nTets, nVerts: nodes.length / 3,
+      layers: nz, sectionTris: sec.tris.length / 3, method: sec.method,
+      q2min: sec.qmin, q2avg: sec.qavg, iters: sec.iters, qmin, qavg: nTets ? qsum / nTets : 0,
+    };
+  });
+  progress(1, 1, 'Done');
+  return { domains, timing };
+}
 
-  const BINS = 20;
-  const hist = new Array(BINS).fill(0);
-  let tets = 0, vertices = 0, qmin = 1, qsum = 0;
+/** Combine per-domain results into the statistics shown in the Settings window. */
+export function meshStats(domains, extra = {}) {
+  const hist = new Array(HIST_BINS).fill(0);
+  let tets = 0, vertices = 0, qmin = 1, qsum = 0, q2min = 1, graded = 0;
   for (const d of domains) {
     tets += d.nTets;
     vertices += d.nVerts;
-    let dmin = 1, dsum = 0;
-    for (let i = 0; i < d.nTets; i++) {
-      const q = d.quality[i];
-      dsum += q;
-      if (q < dmin) dmin = q;
-      hist[Math.min(BINS - 1, Math.floor(q * BINS))]++;
-    }
-    d.qmin = dmin;
-    d.qavg = d.nTets ? dsum / d.nTets : 0;
-    qsum += dsum;
-    if (dmin < qmin) qmin = dmin;
+    qsum += d.qavg * d.nTets;
+    qmin = Math.min(qmin, d.qmin);
+    q2min = Math.min(q2min, d.q2min);
+    if (d.method === 'graded') graded++;
+    for (let i = 0; i < HIST_BINS; i++) hist[i] += d.hist[i];
   }
   return {
-    h,
-    cf,
-    domains,
-    stats: {
-      domains: domains.length, tets, vertices, prisms: tets / 3,
-      qmin, qavg: tets ? qsum / tets : 0, hist, time: performance.now() - t0,
-    },
+    domains: domains.length, tets, vertices, prisms: tets / 3, qmin, qavg: tets ? qsum / tets : 0,
+    q2min, graded, hist, ...extra,
   };
+}
+
+/** Mesh the whole model on the calling thread (fallback when Web Workers are unavailable). */
+export function meshModel(model) {
+  const t0 = performance.now();
+  const s = meshSettings(model);
+  const { domains, timing } = meshParts(model.parts, s);
+  return { h: s.h, cf: s.cf, settings: s, domains, stats: meshStats(domains, { time: performance.now() - t0, timing, reused: 0, workers: 0 }) };
 }
 
 // Faces of a tetrahedron: three vertices, then the opposite one.
@@ -170,54 +277,56 @@ const FACES = [[0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 3, 1], [1, 2, 3, 0]];
 /**
  * Outer surface of a domain's tetrahedra (faces that belong to exactly one kept element),
  * oriented outwards. `plane` = {n:[x,y,z], c} keeps only elements whose centroid satisfies
- * n·p + c >= 0, which is how the clip plane shows the inside of the mesh.
+ * n·p + c >= 0, which is how the clip plane shows the inside of the mesh. Uses the face
+ * neighbours from meshing, so it is a single linear pass.
  */
 export function surfaceOf(dom, plane) {
-  const { nodes, tets, nTets } = dom;
-  const N = nodes.length / 3;
-  const numeric = N < 200000; // (a*N + b)*N + c stays an exact integer
-  const map = new Map();
-  for (let t = 0; t < nTets; t++) {
-    const o = t * 4;
-    if (plane) {
+  const { nodes, tets, nTets, adj } = dom;
+  let keep = null;
+  if (plane) {
+    keep = new Uint8Array(nTets);
+    const [nx, ny, nz] = plane.n;
+    for (let t = 0; t < nTets; t++) {
       let x = 0, y = 0, z = 0;
       for (let k = 0; k < 4; k++) {
-        const v = tets[o + k] * 3;
+        const v = tets[t * 4 + k] * 3;
         x += nodes[v]; y += nodes[v + 1]; z += nodes[v + 2];
       }
-      if ((plane.n[0] * x + plane.n[1] * y + plane.n[2] * z) / 4 + plane.c < 0) continue;
-    }
-    for (let f = 0; f < 4; f++) {
-      const F = FACES[f];
-      let a = tets[o + F[0]], b = tets[o + F[1]], c = tets[o + F[2]], s;
-      if (a > b) { s = a; a = b; b = s; }
-      if (b > c) { s = b; b = c; c = s; }
-      if (a > b) { s = a; a = b; b = s; }
-      const key = numeric ? (a * N + b) * N + c : `${a},${b},${c}`;
-      if (map.has(key)) map.delete(key);
-      else map.set(key, o + f);
+      keep[t] = (nx * x + ny * y + nz * z) / 4 + plane.c >= 0 ? 1 : 0;
     }
   }
-  const nf = map.size;
+  let nf = 0;
+  for (let t = 0; t < nTets; t++) {
+    if (keep && !keep[t]) continue;
+    for (let f = 0; f < 4; f++) {
+      const nb = adj[t * 4 + f];
+      if (nb < 0 || (keep && !keep[nb])) nf++;
+    }
+  }
   const faces = new Uint32Array(nf * 3);
   const faceTet = new Uint32Array(nf);
   let i = 0;
-  for (const v of map.values()) {
-    const f = v & 3;
-    const o = v - f;
-    const F = FACES[f];
-    const a = tets[o + F[0]];
-    let b = tets[o + F[1]], c = tets[o + F[2]];
-    const d = tets[o + F[3]];
-    const ax = nodes[a * 3], ay = nodes[a * 3 + 1], az = nodes[a * 3 + 2];
-    const ux = nodes[b * 3] - ax, uy = nodes[b * 3 + 1] - ay, uz = nodes[b * 3 + 2] - az;
-    const vx = nodes[c * 3] - ax, vy = nodes[c * 3 + 1] - ay, vz = nodes[c * 3 + 2] - az;
-    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const dot = nx * (nodes[d * 3] - ax) + ny * (nodes[d * 3 + 1] - ay) + nz * (nodes[d * 3 + 2] - az);
-    if (dot > 0) { const s = b; b = c; c = s; }
-    faces[i * 3] = a; faces[i * 3 + 1] = b; faces[i * 3 + 2] = c;
-    faceTet[i] = o / 4;
-    i++;
+  for (let t = 0; t < nTets; t++) {
+    if (keep && !keep[t]) continue;
+    const o = t * 4;
+    for (let f = 0; f < 4; f++) {
+      const nb = adj[o + f];
+      if (nb >= 0 && (!keep || keep[nb])) continue;
+      const F = FACES[f];
+      const a = tets[o + F[0]];
+      let b = tets[o + F[1]], c = tets[o + F[2]];
+      const d = tets[o + F[3]];
+      const ax = nodes[a * 3], ay = nodes[a * 3 + 1], az = nodes[a * 3 + 2];
+      const ux = nodes[b * 3] - ax, uy = nodes[b * 3 + 1] - ay, uz = nodes[b * 3 + 2] - az;
+      const vx = nodes[c * 3] - ax, vy = nodes[c * 3 + 1] - ay, vz = nodes[c * 3 + 2] - az;
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      if (nx * (nodes[d * 3] - ax) + ny * (nodes[d * 3 + 1] - ay) + nz * (nodes[d * 3 + 2] - az) > 0) {
+        const s = b; b = c; c = s;
+      }
+      faces[i * 3] = a; faces[i * 3 + 1] = b; faces[i * 3 + 2] = c;
+      faceTet[i] = t;
+      i++;
+    }
   }
   return { faces, faceTet };
 }

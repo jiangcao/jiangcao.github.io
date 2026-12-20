@@ -460,11 +460,12 @@ export class Viewport {
         const nf = faceTet.length;
         if (!nf) continue;
         const N = d.nodes;
-        const nn = N.length / 3;
         const pos = new Float32Array(nf * 9);
         const nor = new Float32Array(nf * 9);
-        const edgeSet = new Set();
-        const epos = [];
+        // Faces are oriented outwards, so on the closed surface each edge appears once as
+        // (p, q) and once as (q, p): taking p < q lists every edge exactly once, no hashing.
+        const epos = new Float32Array(nf * 9 * 2);
+        let ne = 0;
         for (let f = 0; f < nf; f++) {
           const a = faces[f * 3], b = faces[f * 3 + 1], cc = faces[f * 3 + 2];
           const o = f * 9;
@@ -481,11 +482,12 @@ export class Viewport {
           for (let k = 0; k < 9; k += 3) {
             nor[o + k] = nx; nor[o + k + 1] = ny; nor[o + k + 2] = nz;
           }
-          for (const [p, q] of [[a, b], [b, cc], [cc, a]]) {
-            const key = p < q ? p * nn + q : q * nn + p;
-            if (edgeSet.has(key)) continue;
-            edgeSet.add(key);
-            epos.push(N[p * 3], N[p * 3 + 1], N[p * 3 + 2], N[q * 3], N[q * 3 + 1], N[q * 3 + 2]);
+          for (let k = 0; k < 3; k++) {
+            const p = faces[f * 3 + k];
+            const q = faces[f * 3 + (k + 1) % 3];
+            if (p > q) continue;
+            epos[ne++] = N[p * 3]; epos[ne++] = N[p * 3 + 1]; epos[ne++] = N[p * 3 + 2];
+            epos[ne++] = N[q * 3]; epos[ne++] = N[q * 3 + 1]; epos[ne++] = N[q * 3 + 2];
           }
         }
         const g = new THREE.BufferGeometry();
@@ -498,7 +500,7 @@ export class Viewport {
         }));
         mesh.userData.partId = part.id;
         const eg = new THREE.BufferGeometry();
-        eg.setAttribute('position', new THREE.Float32BufferAttribute(epos, 3));
+        eg.setAttribute('position', new THREE.BufferAttribute(epos.slice(0, ne), 3));
         const lines = new THREE.LineSegments(eg, new THREE.LineBasicMaterial({ color: 0x0f1a2a, transparent: true, opacity: 0.55 }));
         lines.raycast = () => {};
         this.meshGroup.add(mesh, lines);

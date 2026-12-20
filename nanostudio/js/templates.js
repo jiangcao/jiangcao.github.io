@@ -136,7 +136,7 @@ export function makeModel(key, given) {
     templateOptions: options,
     unit: 'nm',
     parts,
-    mesh: { preset: 'normal', custom: false, hmax: 4 },
+    mesh: { preset: 'normal', custom: false, hmax: 4, cf: 0.4, growth: 1.5, relax: 8, method: 'graded' },
     nextId: parts.length,
   };
 }

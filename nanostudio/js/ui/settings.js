@@ -2,9 +2,10 @@
 import { h, fmtNum, fmtInt, fmtSci, fmtInput, parseNum, round, clamp } from '../util.js';
 import { ICONS, matIcon } from './icons.js';
 import { MATERIALS, MATERIAL_MAP, PROPS, CATEGORY_LABEL, isSemiconductor } from '../materials.js';
-import { PART_TYPES, partBox, partVolume, modelBox, boxDiagonal, crossSection } from '../geometry.js';
+import { PART_TYPES, partBox, partVolume, modelBox, boxDiagonal } from '../geometry.js';
+import { sweepLength } from '../section.js';
 import { TEMPLATES } from '../templates.js';
-import { SIZE_PRESETS, elementSize, sweepLayers, curvatureFactor } from '../mesher.js';
+import { SIZE_PRESETS, elementSize, sweepLayers, meshSettings } from '../mesher.js';
 import { displayColor, dopingColor, qualityColor } from '../colors.js';
 
 const DOPING_LABEL = { n: 'n-type (donors)', p: 'p-type (acceptors)', i: 'Intrinsic' };
@@ -399,24 +400,48 @@ export class Settings {
   sizeFields() {
     const s = this.store;
     const ms = s.model.mesh;
-    const hNow = elementSize(s.model);
+    const now = meshSettings(s.model);
     const preset = h('select', {
       class: 'inp', 'data-fkey': 'preset', disabled: ms.custom,
       onchange: (e) => s.setMeshSettings({ preset: e.target.value }),
     }, SIZE_PRESETS.map((p) => h('option', { value: p.key, selected: p.key === ms.preset }, p.label)));
     const custom = h('label', { class: 'check' },
-      h('input', { type: 'checkbox', checked: ms.custom, onchange: (e) => s.setMeshSettings({ custom: e.target.checked, hmax: ms.custom ? ms.hmax : hNow }) }),
-      'Custom maximum element size');
+      h('input', {
+        type: 'checkbox', checked: ms.custom,
+        onchange: (e) => s.setMeshSettings({ custom: e.target.checked, hmax: now.h, cf: now.cf, growth: now.growth }),
+      }),
+      'Custom element size parameters');
+    const positive = (key, label, min = 0) => (v) => {
+      if (v > min) s.setMeshSettings({ [key]: v });
+      else s.log(`${label} must be greater than ${min}.`, 'error');
+    };
+    const stale = s.mesh && JSON.stringify(s.mesh.settings) !== JSON.stringify(now);
     return [
       this.field('Element size', preset),
       custom,
-      this.field('Maximum size', this.num(hNow, (v) => {
-        if (v > 0) s.setMeshSettings({ hmax: v });
-        else s.log('Element size must be positive.', 'error');
-      }, 'hmax', { disabled: !ms.custom, nudge: false }), 'nm'),
-      s.mesh && Math.abs(s.mesh.h - hNow) > 1e-9
-        ? h('div', { class: 'callout warn' }, `The plotted mesh was built with ${fmtNum(s.mesh.h)} nm. Build the mesh again to apply the new size.`)
+      this.field('Maximum size', this.num(now.h, positive('hmax', 'Maximum element size'), 'hmax', { disabled: !ms.custom, nudge: false }), 'nm'),
+      this.field('Curvature factor', this.num(now.cf, positive('cf', 'Curvature factor'), 'cf', { disabled: !ms.custom, nudge: false })),
+      this.field('Max. growth rate', this.num(now.growth, positive('growth', 'Growth rate', 1), 'growth', { disabled: !ms.custom, nudge: false })),
+      h('p', { class: 'note' },
+        `On curved surfaces an element edge is at most curvature factor × radius (${Math.ceil(Math.PI / 2 / now.cf - 1e-9)} edges per quarter turn), `
+        + `and neighbouring elements grow by at most ×${now.growth} towards the interior.`),
+      stale ? h('div', { class: 'callout warn' }, 'The plotted mesh was built with other settings. Build the mesh again to apply them.') : null,
+    ];
+  }
+
+  /** How sections with curved edges are meshed: graded remesh + relaxation, or structured. */
+  curvedFields() {
+    const s = this.store;
+    const now = meshSettings(s.model);
+    return [
+      this.field('Method', this.seg([['graded', 'Graded'], ['structured', 'Structured']], now.method,
+        (method) => s.setMeshSettings({ method }))),
+      now.method === 'graded'
+        ? this.field('Relaxation passes', this.num(now.relax, (v) => s.setMeshSettings({ relax: Math.max(0, Math.min(50, Math.round(v))) }), 'relax', { nudge: true }))
         : null,
+      h('p', { class: 'note' }, now.method === 'graded'
+        ? 'Cross-sections with rounded edges are remeshed: small elements along tight curvature, growing smoothly inwards; then interior points are relaxed (spring model) and re-triangulated to even out the element shapes. Points on shared surfaces stay fixed, so neighbouring solids still match.'
+        : 'Cross-sections with rounded edges use fixed structured patterns: fastest, but elements are not graded or smoothed.'),
     ];
   }
 
@@ -458,6 +483,7 @@ export class Settings {
         this.btn(M ? 'Rebuild Mesh' : 'Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' }),
         this.btn('Clear', () => this.actions.clearMesh(), { disabled: !M })),
       this.sec('Element Size', ...this.sizeFields()),
+      this.sec('Curved Cross-sections', ...this.curvedFields()),
     ];
     if (!M) {
       out.push(h('div', { class: 'pad' }, h('div', { class: 'callout' },
@@ -477,8 +503,20 @@ export class Settings {
         ['Maximum element size', `${fmtNum(M.h)} nm`],
         ['Minimum element quality', st.qmin.toFixed(3)],
         ['Average element quality', st.qavg.toFixed(3)],
-        ['Build time', `${st.time.toFixed(0)} ms`],
+        ['Graded cross-sections', `${st.graded} of ${st.domains}`],
+        ['Worst cross-section triangle', st.q2min.toFixed(3)],
       ].map(([k, v]) => h('tr', null, h('td', null, k), h('td', { class: 'v' }, v))))),
+      this.sec('Performance', this.table(null, [
+        ['Build time', `${st.time.toFixed(0)} ms`],
+        ['Ran on', st.workers ? `${st.workers} background worker${st.workers > 1 ? 's' : ''}` : 'the page (main thread)'],
+        ['Domains reused unchanged', `${st.reused} of ${st.domains}`],
+        ['Cross-sections reused', fmtInt(st.timing?.reusedSections || 0)],
+        ['Cross-sections', `${(st.timing?.section || 0).toFixed(0)} ms`],
+        ['Sweep', `${(st.timing?.sweep || 0).toFixed(0)} ms`],
+        ['Quality', `${(st.timing?.quality || 0).toFixed(0)} ms`],
+        ['Element neighbours', `${(st.timing?.adjacency || 0).toFixed(0)} ms`],
+      ].map(([k, v]) => h('tr', null, h('td', null, k), h('td', { class: 'v' }, v)))),
+      h('p', { class: 'note' }, 'Domains run in parallel on background workers (times are for the slowest worker). Identical cross-sections are meshed once, and domains you did not change are reused the next time you build.')),
       this.sec('Element Quality Histogram', this.histogram(st),
         h('p', { class: 'note' }, 'Quality 1 is a perfectly regular tetrahedron; values near 0 are flat “sliver” elements. Thin layers meshed with a coarse size produce stretched, lower-quality elements.')),
       this.sec('Elements per Domain', this.table(['#', 'Domain', 'Elements', 'Min. q'], M.domains.map((d) => {
@@ -499,11 +537,12 @@ export class Settings {
     return [
       this.head(ICONS.size, 'Size', 'Mesh 1'),
       this.sec('Element Size', ...this.sizeFields()),
-      this.sec('Predefined Sizes', this.table(['Preset', 'Max. size', 'Arc segments / 90°'], SIZE_PRESETS.map((p) =>
+      this.sec('Curved Cross-sections', ...this.curvedFields()),
+      this.sec('Predefined Sizes', this.table(['Preset', 'Max. size', 'Edges / 90°', 'Growth'], SIZE_PRESETS.map((p) =>
         h('tr', { class: 'clickable' + (!s.model.mesh.custom && p.key === s.model.mesh.preset ? ' current' : ''),
           onclick: () => s.setMeshSettings({ preset: p.key, custom: false }) },
         h('td', null, p.label), h('td', { class: 'v' }, `${fmtNum(+(diag * p.f).toPrecision(3))} nm`),
-        h('td', { class: 'v' }, `≥ ${Math.ceil(Math.PI / 2 / p.cf - 1e-9)}`)))),
+        h('td', { class: 'v' }, `≥ ${Math.ceil(Math.PI / 2 / p.cf - 1e-9)}`), h('td', { class: 'v' }, `×${p.growth}`)))),
         h('p', { class: 'note' }, `Presets scale with the device diagonal (${fmtNum(round(diag, 1))} nm). Curved surfaces always get at least the listed number of element edges per quarter turn, however small their radius, so rounded corners stay round.`)),
       h('div', { class: 'btn-row pad' },
         this.btn('Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' })),
@@ -517,15 +556,19 @@ export class Settings {
       this.head(ICONS.tetra, 'Swept Tetrahedral 1', 'Mesh 1'),
       this.sec('How the Mesh is Built',
         h('ol', { class: 'guide' },
-          h('li', null, 'The cross-section of each solid is triangulated with the chosen element size.'),
+          h('li', null, 'The cross-section of each solid is triangulated. Straight-sided sections use a structured grid; sections with curved edges are remeshed with elements graded from the curvature, then relaxed.'),
           h('li', null, 'The triangles are swept along the solid’s axis in layers, giving triangular prisms.'),
           h('li', null, 'Each prism is split into three tetrahedra. The split follows the vertex numbering, so neighbouring elements always share complete faces (a conforming mesh).'))),
-      this.sec('Sweep Plan', this.table(['#', 'Domain', 'Triangles', 'Layers'], s.parts.map((p, i) => {
-        const cs = crossSection(p, hNow, curvatureFactor(s.model));
+      this.sec('Sweep Plan', this.table(['#', 'Domain', 'Section', 'Triangles', 'Layers'], s.parts.map((p, i) => {
+        const d = s.mesh?.domains.find((x) => x.partId === p.id);
         return h('tr', null, h('td', { class: 'n' }, i + 1), h('td', null, p.name),
-          h('td', { class: 'v' }, fmtInt(cs.tris.length / 3)), h('td', { class: 'v' }, sweepLayers(cs.L, hNow)));
+          h('td', null, d ? (d.method === 'graded' ? 'graded' : 'structured') : '—'),
+          h('td', { class: 'v' }, d ? fmtInt(d.sectionTris) : '—'),
+          h('td', { class: 'v' }, sweepLayers(sweepLength(p), hNow)));
       }), 'domtable'),
-      h('p', { class: 'note' }, `With a maximum element size of ${fmtNum(hNow)} nm.`)),
+      h('p', { class: 'note' }, s.mesh
+        ? `Maximum element size ${fmtNum(hNow)} nm. Graded sections have curved edges and were remeshed and relaxed.`
+        : `Maximum element size ${fmtNum(hNow)} nm. Build the mesh to see each cross-section.`)),
       h('div', { class: 'btn-row pad' },
         this.btn('Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' })),
     ];

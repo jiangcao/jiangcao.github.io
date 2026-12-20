@@ -51,9 +51,23 @@ export class Overlays {
     this.tooltip.hidden = true;
   }
 
-  setBusy(text) {
+  /** Busy card with an optional progress bar and Cancel button; null hides it. */
+  setBusy(text, onCancel) {
     this.busy.hidden = !text;
-    if (text) this.busy.replaceChildren(h('div', { class: 'glass busy-card' }, h('span', { class: 'spinner' }), text));
+    if (!text) return;
+    this.busyLabel = h('div', { class: 'busy-label' }, '');
+    this.busyBar = h('div', { class: 'busy-bar' });
+    this.busy.replaceChildren(h('div', { class: 'glass busy-card' },
+      h('div', { class: 'busy-row' }, h('span', { class: 'spinner' }), h('b', null, text),
+        onCancel ? h('button', { class: 'btn small', type: 'button', onclick: onCancel }, 'Cancel') : null),
+      h('div', { class: 'busy-track' }, this.busyBar),
+      this.busyLabel));
+  }
+
+  setBusyProgress(fraction, label) {
+    if (this.busy.hidden || !this.busyBar) return;
+    this.busyBar.style.width = `${Math.round(Math.min(1, Math.max(0, fraction)) * 100)}%`;
+    this.busyLabel.textContent = label || '';
   }
 
   refresh() {
