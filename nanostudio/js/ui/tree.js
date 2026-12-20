@@ -36,6 +36,7 @@ export class Tree {
     add('mesh', 'Mesh 1', ICONS.mesh, 2, { kids: true, badge: s.mesh ? null : 'not built' });
     add('mesh-size', 'Size', ICONS.size, 3);
     add('mesh-swept', 'Swept Tetrahedral 1', ICONS.tetra, 3);
+    add('script', 'Python Workflow', ICONS.python, 1, { tag: 'py' });
     return out;
   }
 

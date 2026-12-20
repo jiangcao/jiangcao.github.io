@@ -165,6 +165,7 @@ export class Settings {
     else if (node === 'mesh') content = this.meshView();
     else if (node === 'mesh-size') content = this.meshSizeView();
     else if (node === 'mesh-swept') content = this.sweptView();
+    else if (node === 'script') content = this.scriptView();
     else content = this.geomView();
     this.el.replaceChildren(...content.filter(Boolean));
     this.el.scrollTop = this.lastNode === node ? scroll : 0;
@@ -546,6 +547,58 @@ export class Settings {
         h('p', { class: 'note' }, `Presets scale with the device diagonal (${fmtNum(round(diag, 1))} nm). Curved surfaces always get at least the listed number of element edges per quarter turn, however small their radius, so rounded corners stay round.`)),
       h('div', { class: 'btn-row pad' },
         this.btn('Build Mesh', () => this.actions.buildMesh(), { icon: 'buildMesh', cls: 'primary' })),
+    ];
+  }
+
+  scriptView() {
+    const panel = this.actions.python?.();
+    const code = (t) => h('code', null, t);
+    const ref = (rows) => this.table(null, rows.map(([c, d]) => h('tr', null, h('td', null, code(c)), h('td', null, d))), 'apiref');
+    return [
+      this.head(ICONS.python, 'Python Workflow', panel ? panel.filename : 'workflow.py'),
+      h('div', { class: 'pad' }, h('div', { class: 'callout' },
+        'A workflow is a Python script that builds a device. Run it here, in the Python panel below the Graphics window, or locally with the same nanostudio package. Save it as a .py file and open it again later, or write the current model as a script.')),
+      h('div', { class: 'btn-row pad' },
+        this.btn('Run', () => { this.actions.showBottom('python'); panel?.run(); }, { icon: 'run', cls: 'primary' }),
+        this.btn('Open', () => this.actions.openFile(), { icon: 'open' }),
+        this.btn('Save', () => panel?.save(), { icon: 'save' }),
+        this.btn('Model → Script', () => { this.actions.showBottom('python'); panel?.exportModel(); }, { icon: 'export' })),
+      this.sec('Building a Model', ref([
+        ['import nanostudio as ns', 'The package (the same in the app and locally)'],
+        ['ns.Model("Name")', 'An empty model'],
+        ['ns.Model.from_template("sheet", sheets=3, corner_radius=2)', 'Start from planar, finfet, gaa or sheet'],
+        ['ns.current()', 'The model open in the app (app only)'],
+        ['m.add_block(name, center, size, material, doping, corner_radius)', 'Rectangular solid'],
+        ['m.add_cylinder(name, center, radius, length, axis)', 'Solid cylinder'],
+        ['m.add_tube(name, center, inner_radius, outer_radius, length)', 'Hollow cylinder'],
+        ['m.add_wrap(name, center, inner_width, inner_height, thickness, length)', 'Tri-gate shell (∩)'],
+        ['m.add_sleeve(name, center, inner_width, inner_height, thickness, length, inner_radius, outer_radius)', 'Four-sided shell'],
+        ['m.remove(name)   m.duplicate(name, offset=(0, 10, 0))', 'Remove or copy a part'],
+      ])),
+      this.sec('Editing Parts', ref([
+        ['p = m["Gate"]   m[3]   for p in m: …', 'A part by name or domain number; loop over parts'],
+        ['p.material = "HfO2"', 'Any id from the material library'],
+        ['p.doping = ns.n_type(1e20)   ns.p_type(1e16)   ns.intrinsic()', 'Doping in cm⁻³'],
+        ['p.center = (0, 0, 10)   p.move(dz=2)', 'Position in nm'],
+        ['p.size = (20, 8, 20)   p.corner_radius = 2', 'Block size and rounding'],
+        ['p.radius   p.length   p.thickness   p.inner_width …', 'Shape parameters by name'],
+        ['p.set(length=25, thickness=4)', 'Several at once (checked together)'],
+        ['p.visible = False   p.name = "Gate A"', 'Visibility and label'],
+      ])),
+      this.sec('Mesh, Display, Files', ref([
+        ['m.mesh.preset = "finer"', 'Element size preset'],
+        ['m.mesh.custom(max_size=2, curvature_factor=0.3, growth_rate=1.4)', 'Your own sizes'],
+        ['m.mesh.relaxation = 8   m.mesh.method = "graded"', 'Curved cross-sections'],
+        ['stats = m.mesh.build()', 'Mesh and return statistics (app only; locally returns None)'],
+        ['ns.show(m)', 'Show this model in the app when the script ends'],
+        ['print(m.summary())', 'Table of parts'],
+        ['m.save("device.nano.json")   ns.load(path)', 'Model files (open them with File › Open)'],
+        ['m.save_script("device.py")   m.to_script()', 'Write the model as a workflow script'],
+      ])),
+      this.sec('Running Locally',
+        h('p', { class: 'note strong' }, 'The nanostudio package installs from this project with uv:'),
+        h('pre', { class: 'codeblock' }, 'uv sync\nuv run python my_workflow.py'),
+        h('p', { class: 'note' }, 'Scripts behave the same, except that meshing happens in the app: m.mesh.build() warns and returns None locally. Save the model or the script and open it here to mesh it.')),
     ];
   }
 

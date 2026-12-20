@@ -31,3 +31,7 @@ gems:
 exclude:
   - Gemfile
   - Gemfile.lock
+
+# NanoStudio ships a Python package; Jekyll skips files starting with "_" unless listed here.
+include:
+  - __init__.py

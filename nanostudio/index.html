@@ -58,12 +58,14 @@
           <div class="viewport" id="viewport"></div>
         </div>
         <div class="hsplitter" id="hsplitter"></div>
-        <div class="panel messages-panel">
-          <div class="panel-header">
-            <span class="panel-title">Messages</span>
+        <div class="panel messages-panel" id="bottom-panel">
+          <div class="panel-header ptabs" role="tablist">
+            <button class="ptab active" type="button" role="tab" data-tab="messages">Messages</button>
+            <button class="ptab" type="button" role="tab" data-tab="python">Python</button>
             <div class="panel-tools" id="messages-tools"></div>
           </div>
           <div class="panel-body messages" id="messages"></div>
+          <div class="panel-body python" id="python" hidden></div>
         </div>
       </section>
     </main>
@@ -71,7 +73,7 @@
     <footer class="statusbar" id="statusbar"></footer>
   </div>
 
-  <input type="file" id="file-input" accept=".json,application/json" hidden />
+  <input type="file" id="file-input" accept=".json,.py,application/json,text/x-python" hidden />
   <script type="module" src="js/main.js"></script>
 </body>
 </html>

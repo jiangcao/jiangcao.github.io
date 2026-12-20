@@ -4,6 +4,8 @@ import { Store } from './store.js';
 import { Viewport } from './viewport.js';
 import { SIZE_PRESETS } from './mesher.js';
 import { MeshClient } from './meshClient.js';
+import { PyClient } from './pyClient.js';
+import { PythonPanel, EXAMPLES } from './ui/pythonPanel.js';
 import { MATERIALS, MATERIAL_MAP, CATEGORY_LABEL } from './materials.js';
 import { TEMPLATES } from './templates.js';
 import { PART_TYPES } from './geometry.js';
@@ -32,6 +34,27 @@ function assignToSelection(matId) {
 }
 
 const meshClient = new MeshClient();
+const pyClient = new PyClient();
+let pythonPanel = null;
+
+/** Show the Messages or Python tab of the bottom panel. */
+function showBottom(tab) {
+  for (const b of document.querySelectorAll('.ptab')) b.classList.toggle('active', b.dataset.tab === tab);
+  $('#messages').hidden = tab !== 'messages';
+  $('#python').hidden = tab !== 'python';
+  $('#messages-tools').hidden = tab !== 'messages';
+  const center = $('#center');
+  const cur = parseFloat(getComputedStyle(center).getPropertyValue('--h-messages')) || 132;
+  if (tab === 'python' && cur < 300) {
+    center.dataset.prevHeight = cur;
+    center.style.setProperty('--h-messages', '340px');
+  } else if (tab === 'messages' && center.dataset.prevHeight) {
+    center.style.setProperty('--h-messages', center.dataset.prevHeight + 'px');
+    delete center.dataset.prevHeight;
+  }
+  if (tab === 'python') pythonPanel.editor.focus();
+}
+
 let meshing = false;
 
 async function buildMesh() {
@@ -80,6 +103,11 @@ function openFile() {
   input.onchange = async () => {
     const file = input.files[0];
     if (!file) return;
+    if (/\.py$/i.test(file.name)) {
+      showBottom('python');
+      pythonPanel.openText(file.name, await file.text());
+      return;
+    }
     try {
       const ok = store.openModel(JSON.parse(await file.text()));
       if (ok) store.log(`Opened ${file.name} (${store.parts.length} domains).`, 'ok');
@@ -212,6 +240,23 @@ const defs = {
     },
     active: () => store.view.attach,
   },
+  pyRun: { label: 'Run', icon: 'run', title: 'Run the workflow script (Ctrl/⌘ Enter in the editor)', run: () => { showBottom('python'); pythonPanel.run(); } },
+  pyStop: { label: 'Stop', icon: 'stop', title: 'Stop the running script', run: () => pythonPanel.stop() },
+  pyNew: { label: 'New Script', icon: 'newDoc', title: 'Start a new workflow script', run: () => { showBottom('python'); pythonPanel.newScript(); } },
+  pyOpen: { label: 'Open Script', icon: 'open', title: 'Open a .py workflow', run: openFile },
+  pySave: { label: 'Save Script', icon: 'save', title: 'Save the workflow as a .py file', run: () => pythonPanel.save() },
+  pyExport: {
+    label: 'Model → Script', icon: 'export', title: 'Write the current model as a Python workflow script',
+    run: () => { showBottom('python'); pythonPanel.exportModel(); },
+  },
+  pyExamples: {
+    label: 'Examples', icon: 'book', title: 'Load an example workflow',
+    menu: () => [{ header: 'Example workflows' }, ...EXAMPLES.map((x) => ({
+      label: x.label, hint: x.hint, icon: ICONS.python, run: () => { showBottom('python'); pythonPanel.loadExample(x.file); },
+    }))],
+  },
+  pyPanel: { label: 'Python Panel', icon: 'python', title: 'Show the Python editor', run: () => showBottom('python') },
+  pyHelp: { label: 'API Reference', icon: 'book', title: 'Python API quick reference', run: () => { store.setTreeNode('script'); showBottom('python'); } },
   showGeometry: { label: 'Geometry', icon: 'geometry', title: 'Plot the geometry', run: () => store.setTreeNode('geom'), active: () => store.view.mode === 'geometry' },
 
   // materials
@@ -307,6 +352,14 @@ const tabs = [
     ],
   },
   {
+    id: 'python', label: 'Python', groups: [
+      { label: 'Run', items: ['pyRun', 'pyStop'] },
+      { label: 'Workflow', items: ['pyNew', 'pyOpen', 'pySave'] },
+      { label: 'Model', items: ['pyExport'] },
+      { label: 'Learn', items: ['pyExamples', 'pyHelp', 'pyPanel'] },
+    ],
+  },
+  {
     id: 'view', label: 'View', groups: [
       { label: 'Camera', items: ['zoomExtents', ['viewIso', 'viewFront'], ['viewTop', 'viewSide'], 'perspective'] },
       { label: 'Display', items: [['edges', 'wireframe', 'transparency'], ['grid', 'colorBy']] },
@@ -319,7 +372,9 @@ const tabs = [
 // ---------------------------------------------------------------- UI assembly
 
 const actions = {
-  buildMesh, clearMesh, contextMenu, toggleFocus,
+  buildMesh, clearMesh, contextMenu, toggleFocus, openFile,
+  showBottom: (t) => showBottom(t),
+  python: () => pythonPanel,
   focusPart: (id) => viewport.focusPart(id),
 };
 
@@ -346,10 +401,27 @@ $('#builder-tools').append(
 store.on('tree', () => {
   const n = store.treeNode;
   if (n === 'mesh' || n.startsWith('mesh-')) ribbon.show('mesh');
+  else if (n === 'script') ribbon.show('python');
   else if (n === 'materials' || n.startsWith('mat:')) ribbon.show('materials');
 });
 
 // ---------------------------------------------------------------- messages, title, status bar
+
+for (const b of document.querySelectorAll('.ptab')) b.addEventListener('click', () => showBottom(b.dataset.tab));
+pythonPanel = new PythonPanel($('#python'), {
+  store, py: pyClient, openFile,
+  log: (text, level) => store.log(text, level),
+  openModel(json, mesh, filename) {
+    if (!store.openModel(JSON.parse(json), `Run ${filename}`)) {
+      store.log(`${filename} produced a model the app could not read.`, 'error');
+      return;
+    }
+    if (mesh) store.setMesh(mesh);
+    store.log(`Ran ${filename}: model “${store.model.name}” with ${store.parts.length} domains`
+      + (mesh ? ` and a mesh of ${fmtInt(mesh.stats.tets)} tetrahedra` : '') + '. Undo (Ctrl/⌘ Z) restores the previous model.', 'ok');
+    if (mesh) store.setTreeNode('mesh');
+  },
+});
 
 const msgEl = $('#messages');
 function addMessage(m) {
@@ -412,7 +484,7 @@ for (const sp of document.querySelectorAll('.splitter')) {
     const start = sp.nextElementSibling.getBoundingClientRect().height;
     const y0 = e.clientY;
     const move = (ev) => {
-      const hgt = Math.min(420, Math.max(60, start - (ev.clientY - y0)));
+      const hgt = Math.min(640, Math.max(60, start - (ev.clientY - y0)));
       $('#center').style.setProperty('--h-messages', hgt + 'px');
     };
     const up = () => { sp.removeEventListener('pointermove', move); sp.removeEventListener('pointerup', up); };

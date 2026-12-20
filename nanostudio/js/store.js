@@ -336,10 +336,10 @@ export class Store {
   }
 
   /** Replace the model with one read from a file. Returns false if the file is not a model. */
-  openModel(obj) {
+  openModel(obj, label = 'Open file') {
     const m = normalizeModel(obj);
     if (!m) return false;
-    this.commit('Open file', () => { this.model = m; });
+    this.commit(label, () => { this.model = m; });
     this.selectedId = null;
     this.setTreeNode('geom');
     this.emit('fit');
