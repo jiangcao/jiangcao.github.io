@@ -1,7 +1,7 @@
 // Calcul mode: compute resources, the Solver (code, boundary conditions, k-points, settings), jobs and their progress.
 // The structure being built is never changed here: boundary conditions and vacuum make a separate input structure for the
 // job (shown in the viewer), and results go to the results store (results.js), which Analyse reads.
-import { apiFetch, hasToken, LOCKED } from './auth.js';
+import { apiFetch, hasToken, LOCKED, SESSION } from './auth.js';
 import { cellFromParams, cellParams, det3, v } from './structure.js';
 import * as store from './results.js';
 
@@ -171,8 +171,16 @@ export function initCalc(root, app) {
     const ngpu = (h.resources?.gpus || []).length;
     if (r.accelerator === 'gpu' && !h.slurm && !ngpu) r.accelerator = 'cpu';
     if (r.accelerator === 'cpu') r.gpus = 0; else r.gpus = Math.max(1, r.gpus || 1);
+    const lim = limits();
+    if (lim) { // the account's limits on the multi-user server: the host's defaults are fitted to them
+      if (!S.res[S.host]?.threads && r.mpi * r.threads > lim.max_cores) r.threads = Math.max(1, Math.floor(lim.max_cores / r.mpi));
+      if (!lim.gpus) { r.accelerator = 'cpu'; r.gpus = 0; }
+    }
     return r;
   }
+  /** The limits of the signed-in account on the multi-user server, or null. */
+  const limits = () => (SESSION.mode === 'multi' && SESSION.user ? SESSION.user.limits : null);
+  const isAdmin = () => SESSION.mode !== 'multi' || SESSION.user?.role === 'admin';
 
   // ------------------------------------------------------------------ the job's structure (the model is never changed)
   let jsCache = { key: null, s: null };
@@ -430,17 +438,17 @@ export function initCalc(root, app) {
       <div class="backend"><i class="sdot ${dot}"></i><span>${line}</span></div>
       ${st?.available || rs.cpus ? `<div class="res-grid">
         <div class="kv"><span>Cores</span><b>${rs.cpus ?? '—'}</b></div><div class="kv"><span>Memory</span><b>${rs.mem_gb != null ? `${rs.mem_gb} GB` : '—'}</b></div>
-        <div class="kv"><span>GPUs</span><b>${ngpu}</b></div><div class="kv"><span>Parallel jobs</span><b><input type="number" id="cl-parallel" min="1" max="${Math.min(32, rs.cpus || 32)}" value="${h.parallel || 1}" style="width:54px" title="Jobs that may run at the same time on this host, each in its own worker" /></b></div></div>
+        <div class="kv"><span>GPUs</span><b>${ngpu}</b></div><div class="kv"><span>Parallel jobs</span><b><input type="number" id="cl-parallel" min="1" max="${Math.min(32, rs.cpus || 32)}" value="${h.parallel || 1}" style="width:54px" title="${isAdmin() ? 'Jobs that may run at the same time on this host, each in its own worker' : 'Set by the administrators'}" ${isAdmin() ? '' : 'disabled'} /></b></div></div>
         ${ngpu ? `<div class="gpu-list">${rs.gpus.map((g, i) => `GPU ${i}: ${esc(g.name)} ${esc(g.memory)}`).join('<br>')}</div>` : ''}
         <div class="res-row">
           <label>MPI processes per job<input type="number" id="cl-mpi" min="1" max="1024" value="${r.mpi}" ${isML() || FORCE_FIELDS.has(S.backend) ? `disabled title="${esc(S.backend)} runs as one process: use threads${S.backend === 'lammps' ? '' : ' or a GPU'}"` : ''} /></label>
           <label>Threads per process<input type="number" id="cl-threads" min="1" max="256" value="${r.threads}" /></label>
-          <label>Accelerator<select id="cl-acc"><option value="cpu" ${r.accelerator === 'cpu' ? 'selected' : ''}>CPU</option><option value="gpu" ${r.accelerator === 'gpu' ? 'selected' : ''} ${gpuOk ? '' : 'disabled'}>GPU${gpuOk ? '' : ' (not available for this code here)'}</option></select></label>
+          <label>Accelerator<select id="cl-acc"><option value="cpu" ${r.accelerator === 'cpu' ? 'selected' : ''}>CPU</option><option value="gpu" ${r.accelerator === 'gpu' ? 'selected' : ''} ${gpuOk && (!limits() || limits().gpus) ? '' : 'disabled'}>GPU${!gpuOk ? ' (not available for this code here)' : limits() && !limits().gpus ? ' (not for your account)' : ''}</option></select></label>
           <label>GPUs per job<input type="number" id="cl-gpus" min="0" max="${h.slurm ? 16 : ngpu}" value="${r.gpus}" ${r.accelerator === 'gpu' ? '' : 'disabled'} /></label>
           ${h.slurm ? `<label>Slurm partition<select id="cl-part">${(rs.partitions || []).map((p) => `<option ${p === r.partition ? 'selected' : ''}>${esc(p)}</option>`).join('') || '<option value="">default</option>'}</select></label>
             <label>Time limit (min)<input type="number" id="cl-time" min="1" max="10080" value="${r.time}" /></label>` : ''}
         </div>
-        <div class="res-total">${cores} core${cores > 1 ? 's' : ''}${r.gpus ? ` + ${r.gpus} GPU${r.gpus > 1 ? 's' : ''}` : ''} per job${rs.cpus && !h.slurm && cores <= rs.cpus ? ` · ${Math.floor(rs.cpus / cores) === 1 ? 'one such job fills' : `${Math.floor(rs.cpus / cores)} such jobs fit on`} the ${rs.cpus} cores` : ''}${rs.cpus && cores > rs.cpus && !h.slurm ? ' · <b style="color:var(--danger)">more than the host has</b>' : ''}</div>` : ''}
+        <div class="res-total">${cores} core${cores > 1 ? 's' : ''}${r.gpus ? ` + ${r.gpus} GPU${r.gpus > 1 ? 's' : ''}` : ''} per job${rs.cpus && !h.slurm && cores <= rs.cpus ? ` · ${Math.floor(rs.cpus / cores) === 1 ? 'one such job fills' : `${Math.floor(rs.cpus / cores)} such jobs fit on`} the ${rs.cpus} cores` : ''}${rs.cpus && cores > rs.cpus && !h.slurm ? ' · <b style="color:var(--danger)">more than the host has</b>' : ''}${limits() ? ` · your limit: ${limits().max_cores} cores per job, ${limits().max_jobs} jobs at a time${cores > limits().max_cores ? ' · <b style="color:var(--danger)">above your limit</b>' : ''}` : ''}</div>` : ''}
     </section>`;
   }
 

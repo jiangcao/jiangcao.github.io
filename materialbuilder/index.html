@@ -69,8 +69,8 @@
             <button data-cmd="wrap"><span>Wrap atoms into cell</span></button>
           </div>
         </div>
-        <div class="menu edits">
-          <button class="menu-btn">Build</button>
+        <div class="menu" id="templates-menu">
+          <button class="menu-btn" title="Molecules, crystals and example files: picking one opens it in Build">Templates</button>
           <div class="menu-pop wide" id="build-menu"></div>
         </div>
         <div class="menu">
@@ -92,6 +92,10 @@
           </div>
         </div>
         <span class="mode-sep"></span>
+        <button class="menu-btn mode-btn active" data-app-mode="build" title="Build: edit the structure, or pick another one">
+          <svg viewBox="0 0 24 24"><circle cx="7" cy="7" r="3"/><circle cx="17" cy="9" r="2.5"/><circle cx="10" cy="17" r="3.5"/><path d="M9.6 8.3l5 .3M8 9.8l1.2 3.8M15.7 11.1l-3.4 3.3"/></svg>
+          Build
+        </button>
         <button class="menu-btn mode-btn" data-app-mode="calc" title="Run calculations on the structure (the structure stays as it is)">
           <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h2M12 11h2M16 11h0M8 15h2M12 15h2M8 18h2M12 18h2M16 15v3"/></svg>
           Calcul

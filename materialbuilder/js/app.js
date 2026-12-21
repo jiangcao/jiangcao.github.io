@@ -1,6 +1,7 @@
 // MaterialBuilder application: state, UI wiring, editing tools.
 import { LOCKED } from './auth.js'; // first: takes the access token out of the address
 import { isTouchUI, setTouch, touchSetting } from './touch.js'; // the touch layout on an iPad, and the offline copy
+import { initAccount } from './account.js'; // sign-in and administration of the multi-user server
 import { Viewer } from './viewer.js';
 import { Structure, v, cellFromParams, cellParams, suggestPosition, saturateWithHydrogen, openValence, angle, dihedral } from './structure.js';
 import { element, ELEMENTS, normalizeSymbol } from './elements.js';
@@ -98,7 +99,7 @@ function commit(structure, message) {
 }
 
 function loadFrames(frames, { name, message } = {}) {
-  if (!editable()) return;
+  if (state.appMode !== 'build') setAppMode('build'); // picking another structure (template, file, database) goes back to Build
   state.undo.push(snapshot());
   state.redo = [];
   stopPlayback();
@@ -863,10 +864,10 @@ document.addEventListener('pointerdown', (e) => {
   if (!e.target.closest('.menu')) $$('.menu.open').forEach((m) => m.classList.remove('open'));
 }, true);
 
-function modal(title, bodyHTML, { foot = '', narrow = false } = {}) {
+function modal(title, bodyHTML, { foot = '', narrow = false, wide = false } = {}) {
   closeModal();
   const root = $('#modal-root');
-  root.innerHTML = `<div class="backdrop"><div class="modal ${narrow ? 'narrow' : ''}">
+  root.innerHTML = `<div class="backdrop"><div class="modal ${narrow ? 'narrow' : ''} ${wide ? 'wide' : ''}">
     <div class="modal-head"><h2>${title}</h2><button class="icon-btn" data-close><svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
     <div class="modal-body">${bodyHTML}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ''}</div></div>`;
   const bd = root.firstElementChild;
@@ -1466,7 +1467,7 @@ function setAppMode(mode) {
   $$('.mode-btn[data-app-mode]').forEach((b) => b.classList.toggle('active', b.dataset.appMode === mode));
   const banner = $('#mode-banner');
   banner.hidden = mode === 'build';
-  banner.innerHTML = MODE_TEXT[mode] ? `<svg class="lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>${MODE_TEXT[mode]}</span><button class="chip-btn" data-app-mode="build">Back to Build</button>` : '';
+  banner.innerHTML = MODE_TEXT[mode] ? `<svg class="lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>${MODE_TEXT[mode]}</span><button class="chip-btn" data-app-mode="build" title="Edit this structure">Edit structure</button><button class="chip-btn" data-pick-structure title="A template, a file or a database entry: it opens in Build">Pick another…</button>` : '';
   $('#hover-tip').style.display = 'none';
   requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
   if (mode === 'build') {
@@ -1486,7 +1487,34 @@ function setAppMode(mode) {
   if (mode === 'workflow') { setStatus(isTouchUI() ? 'Workflow: drag from an output to an input to link nodes, double-tap or press and hold for a new node, pinch to zoom' : 'Workflow: drag from an output to an input to link nodes, double-click for a new node — the structure is read-only'); workflowPanel.enter(); }
 }
 
+/** Another structure from anywhere: templates, a file or the databases; whichever is chosen opens in Build. */
+function pickStructureMenu(x, y) {
+  const pop = popup(x, y, `<h4>Pick another structure</h4>
+    <button class="item" data-pick="templates">Molecules and crystals<span class="sub">templates</span></button>
+    <button class="item" data-pick="database">Search the databases<span class="sub">OPTIMADE, PubChem</span></button>
+    <button class="item" data-pick="open">Open a file<span class="sub">xyz, extxyz, POSCAR, CIF…</span></button>
+    <button class="item" data-pick="new">Start from an empty structure</button>`);
+  pop.style.top = `${Math.max(8, y - pop.offsetHeight - 8)}px`; // above the button
+  pop.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-pick]');
+    if (!b) return;
+    closePopups();
+    const what = b.dataset.pick;
+    if (what === 'templates') {
+      setAppMode('build');
+      requestAnimationFrame(() => $('#templates-menu').classList.add('open'));
+    } else if (what === 'new') COMMANDS.new();
+    else COMMANDS[what]();
+  });
+}
+
 document.addEventListener('click', (e) => {
+  const pick = e.target.closest('[data-pick-structure]');
+  if (pick) {
+    const r = pick.getBoundingClientRect();
+    pickStructureMenu(r.left, r.top);
+    return;
+  }
   const b = e.target.closest('button[data-app-mode]'); // not body, which carries the current mode
   if (!b) return;
   $$('.menu.open').forEach((m) => m.classList.toggle('open', false));
@@ -1508,6 +1536,7 @@ const workflowPanel = initWorkflow($('#workflow-panel'), $('#wf-editor'), {
   applyStructure: (s) => { setAppMode('build'); commit(s, `Opened ${s.name || 'a structure of the workflow'} from the workflow`); viewer.fit(); },
 });
 document.body.dataset.appMode = 'build';
+initAccount({ modal, closeModal, toast, openWorkflow: (id) => { setAppMode('workflow'); workflowPanel.open(id); } });
 
 // expose for debugging in the console
 window.mb = { state, viewer, cur, commit, calcPanel, analysePanel, workflowPanel, setAppMode };

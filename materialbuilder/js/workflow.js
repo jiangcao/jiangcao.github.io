@@ -1325,6 +1325,7 @@ export function initWorkflow(panel, editor, app) {
       schedulePoll(100);
     },
     leave() { closeMenu(); },
+    open(id) { open(id); },
     key,
   };
 }

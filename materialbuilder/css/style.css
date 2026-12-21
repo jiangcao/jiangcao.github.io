@@ -649,7 +649,7 @@ body.panel-hidden .sidepanel { display: none; }
 @media (max-width: 1240px) {
   .touch-ui .brand span, .touch-ui .doc-title .doc-formula { display: none; }
   .touch-ui .menus { margin-left: 0; }
-  .touch-ui .mode-btn, .touch-ui .menu-btn.accent { font-size: 0; gap: 0; padding: 8px 11px; }
+  .touch-ui .mode-btn:not([data-app-mode="build"]), .touch-ui .menu-btn.accent { font-size: 0; gap: 0; padding: 8px 11px; }
   .touch-ui .mode-btn svg, .touch-ui .menu-btn.accent svg { width: 20px; height: 20px; }
 }
 @media (max-width: 1100px) {
@@ -660,4 +660,84 @@ body.panel-hidden .sidepanel { display: none; }
   .touch-ui .doc-title { display: none; }
   .touch-ui .workspace { grid-template-columns: 60px 1fr 316px; }
   .touch-ui .topbar { gap: 6px; padding: 0 8px; }
+}
+
+/* ================= accounts (multi-user server) ================= */
+.modal.wide { width: min(1180px, calc(100vw - 32px)); }
+.auth-screen { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: radial-gradient(ellipse 80% 70% at 50% 35%, #1e2636 0%, #0a0d13 75%); overflow-y: auto; }
+.auth-card { width: min(420px, 100%); padding: 26px 26px 20px; background: var(--panel); border: 1px solid var(--border-2); border-radius: 18px; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5); }
+.auth-card h2 { margin: 6px 0 8px; font-size: 17px; }
+.auth-brand { display: flex; align-items: center; gap: 10px; font-size: 18px; margin-bottom: 14px; }
+.auth-brand img { width: 40px; height: 40px; border-radius: 10px; }
+.auth-brand b { font-weight: 700; background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.auth-form { display: flex; flex-direction: column; gap: 11px; }
+.auth-form [hidden], .auth-form[hidden] { display: none !important; }
+.auth-form label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
+.auth-form input { padding: 9px 11px; font-size: 15px; border-radius: 9px; border: 1px solid var(--border-2); background: var(--panel-2); color: var(--text); }
+.auth-form input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.auth-form .btn { padding: 10px; font-size: 14px; }
+.auth-err { color: var(--danger); min-height: 1em; font-size: 12.5px; }
+.totp-box { margin: 6px 0; padding: 10px 12px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); font-size: 13px; }
+.totp-box p { margin: 4px 0; }
+.qr-wrap { display: grid; place-items: center; margin: 8px 0; }
+.qr-wrap .qr { width: 184px; height: 184px; border-radius: 8px; }
+.qr-wrap .qr * { stroke: none; }
+.totp-key { font-size: 16px; letter-spacing: 0.06em; padding: 8px 10px; margin: 6px 0; background: var(--panel-3); border-radius: 8px; user-select: all; word-break: break-all; }
+.recovery { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; font-size: 14px; user-select: all; }
+.recovery span { padding: 5px 8px; background: var(--panel-3); border-radius: 6px; text-align: center; }
+
+.account-btn { gap: 7px; }
+.account-btn .avatar { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; font-weight: 700; font-size: 12px; }
+.account-btn .acct-name { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.role-tag { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; padding: 1px 5px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+.touch-ui .account-btn .acct-name { display: none; }
+@media (max-width: 1500px) { .account-btn .acct-name, .account-btn .role-tag { display: none; } }
+.account-btn { padding: 4px 6px; }
+.top-actions { flex: none; }
+.doc-title { overflow: hidden; }
+.auth-card a.btn { display: flex; margin-top: 10px; text-decoration: none; padding: 10px; }
+
+.adm-tabs { margin-bottom: 12px; max-width: 420px; }
+.adm-h { margin: 14px 0 6px; font-size: 13px; }
+.adm-scroll { overflow: auto; max-height: 46vh; border: 1px solid var(--border); border-radius: 10px; }
+.adm-scroll.tall { max-height: 62vh; }
+.adm-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.adm-table th { position: sticky; top: 0; background: var(--panel-2); text-align: left; font-weight: 600; color: var(--muted); padding: 7px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.adm-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.adm-table tr.warn td { color: var(--sel); }
+.adm-table input[type="number"] { width: 64px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border-2); background: var(--panel-2); }
+.adm-table select { padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border-2); background: var(--panel-2); }
+.adm-hosts { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.adm-hosts label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.adm-acts { min-width: 170px; }
+.adm-acts > * { margin: 1px 2px; }
+.chip-btn.danger { color: var(--danger); }
+.adm-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); }
+.adm-add input:not([type="checkbox"]) { padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border-2); background: var(--panel); min-width: 160px; }
+.adm-link { margin-bottom: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--ok) 50%, transparent); background: color-mix(in srgb, var(--ok) 10%, transparent); font-size: 12.5px; }
+.adm-link-row { display: flex; gap: 8px; margin-top: 6px; }
+.adm-link-row input { flex: 1; font: 12px var(--mono); padding: 6px 8px; border-radius: 7px; border: 1px solid var(--border-2); background: var(--panel); }
+.adm-machines { display: grid; gap: 12px; }
+.adm-machine { padding: 12px; border-radius: 12px; background: var(--panel-2); border: 1px solid var(--border); }
+.adm-mh { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.adm-mh .st { margin-left: auto; }
+.adm-stats { display: grid; gap: 6px; margin-bottom: 10px; }
+.adm-bar { position: relative; height: 20px; border-radius: 6px; background: var(--panel-3); overflow: hidden; }
+.adm-bar > div { position: absolute; inset: 0 auto 0 0; opacity: 0.55; }
+.adm-bar > span { position: relative; padding: 0 8px; font: 11.5px/20px var(--mono); }
+.st { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--panel-3); color: var(--muted); }
+.st.st-done, .st.st-finished { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.st.st-running { background: var(--accent-soft); color: var(--accent); }
+.st.st-queued, .st.st-draft, .st.st-paused { background: color-mix(in srgb, var(--sel) 16%, transparent); color: var(--sel); }
+.st.st-error, .st.st-failed, .st.st-cancelled, .st.st-interrupted { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+
+/* top bar on narrower windows: the brand name, then the labels of the other modes give way (Build and the active mode keep theirs) */
+@media (max-width: 1420px) {
+  html:not(.touch-ui) .brand span, html:not(.touch-ui) .doc-title .doc-formula { display: none; }
+  html:not(.touch-ui) .menus { margin-left: 0; }
+  html:not(.touch-ui) .menu-btn { padding: 6px 8px; }
+}
+@media (max-width: 1200px) {
+  html:not(.touch-ui) .mode-btn:not(.active):not([data-app-mode="build"]), html:not(.touch-ui) .menu-btn.accent { font-size: 0; gap: 0; }
+  html:not(.touch-ui) .mode-btn svg, html:not(.touch-ui) .menu-btn.accent svg { width: 18px; height: 18px; }
 }
