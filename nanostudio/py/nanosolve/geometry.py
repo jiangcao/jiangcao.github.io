@@ -1,8 +1,11 @@
-"""Cut a NanoStudio model (.nano.json data) at x = x0 and rasterise the cross-section.
+"""Cut a NanoStudio model (.nano.json data) by a plane and rasterise the cut.
 
-The result is a uniform grid in (y, z): nodes carry potentials and wavefunctions, cells carry
-materials (index into a material list), doping and the part they belong to. Axes as in the
-app: x = transport (source -> drain), y = width, z = vertical; lengths in nm.
+The cross-section (plane 'yz') is the plane x = x0 across the transport direction; the
+longitudinal cut (plane 'xz') is the plane y = y0 through the channel, from source to drain.
+The result is a uniform grid in the plane's two axes (u, v) = (y, z) or (x, z): nodes carry
+potentials and wavefunctions, cells carry materials (index into a material list), doping and
+the part they belong to. Axes as in the app: x = transport (source -> drain), y = width,
+z = vertical; lengths in nm.
 """
 from __future__ import annotations
 
@@ -130,9 +133,14 @@ def _inside_2d(part, a, b):
 
 def part_mask(part, x0, Y, Z):
     """Boolean mask of the points (x0, Y, Z) inside a part."""
+    return part_mask_xyz(part, x0, Y, Z)
+
+
+def part_mask_xyz(part, X, Y, Z):
+    """Boolean mask of the points (X, Y, Z) inside a part (arrays or numbers)."""
     p = part["params"]
     fa, fb, fc = (np.array(v, float) for v in FRAMES[p.get("axis", "x")])
-    d = (x0 - p["cx"], Y - p["cy"], Z - p["cz"])
+    d = (X - p["cx"], Y - p["cy"], Z - p["cz"])
     a = fa[0] * d[0] + fa[1] * d[1] + fa[2] * d[2]
     b = fb[0] * d[0] + fb[1] * d[1] + fb[2] * d[2]
     c = fc[0] * d[0] + fc[1] * d[1] + fc[2] * d[2]
@@ -152,16 +160,17 @@ def part_box_yz(part):
 
 @dataclass
 class CrossSection:
-    """A rasterised cut through the device at x = x0."""
+    """A rasterised cut through the device: x = x0 (plane 'yz') or y = x0 (plane 'xz')."""
 
-    x0: float
-    y: np.ndarray                 # node coordinates (ny,)
+    x0: float                     # position of the plane along its normal
+    y: np.ndarray                 # node coordinates (ny,) along the plane's first axis (y, or x)
     z: np.ndarray                 # node coordinates (nz,)
     cell_part: np.ndarray         # (ny-1, nz-1) index into parts, -1 for empty space
     parts: list                   # the model parts that cross the plane
     materials: list = field(default_factory=list)   # material id per cell index (see cell_material)
     cell_material: np.ndarray = None                 # (ny-1, nz-1) index into materials, -1 = vacuum
     cell_doping: np.ndarray = None                   # (ny-1, nz-1) net donors - acceptors, cm^-3
+    plane: str = "yz"
 
     @property
     def h(self):
@@ -172,28 +181,35 @@ class CrossSection:
         return self.y.size, self.z.size
 
 
-def default_cut(model):
-    """Cut through the channel: a part named 'channel' (or 'sheet'), else the gate centre."""
+def default_cut(model, plane="yz"):
+    """Cut through the channel: a part named 'channel' (or 'sheet'), else the gate centre. The
+    plane 'yz' is placed at the channel's x, the plane 'xz' at its y (its centre line)."""
+    key_c = "cx" if plane == "yz" else "cy"
     parts = [p for p in model["parts"] if p.get("visible", True) is not False]
     for key in ("channel", "sheet", "fin", "wire"):
         hits = [p for p in parts if key in p["name"].lower()]
         if hits:
-            return float(np.mean([p["params"]["cx"] for p in hits]))
+            return float(np.mean([p["params"][key_c] for p in hits]))
     gates = [p for p in parts if "gate" in p["name"].lower()]
     pool = gates or parts
-    xs = [part_box_yz(p)[4:] for p in pool]
+    xs = [part_box_yz(p)[4:] if plane == "yz" else part_box_yz(p)[:2] for p in pool]
     return float((min(a for a, _ in xs) + max(b for _, b in xs)) / 2)
 
 
-def rasterise(model, x0=None, h=0.25, margin=0.0, max_nodes=250_000):
-    """Rasterise the cross-section of `model` at x = x0 on a grid of spacing ~h (nm)."""
+def rasterise(model, x0=None, h=0.25, margin=0.0, max_nodes=250_000, plane="yz"):
+    """Rasterise the cut of `model` on a grid of spacing ~h (nm): the cross-section x = x0
+    (plane 'yz', grid in y, z) or the longitudinal cut y = x0 (plane 'xz', grid in x, z)."""
+    if plane not in ("yz", "xz"):
+        raise ValueError("plane must be 'yz' or 'xz'")
     if x0 is None:
-        x0 = default_cut(model)
+        x0 = default_cut(model, plane)
     parts = [p for p in model["parts"] if p.get("visible", True) is not False]
-    cut = [p for p in parts if part_box_yz(p)[4] - 1e-9 <= x0 <= part_box_yz(p)[5] + 1e-9]
+    # bounding boxes as (u0, u1, z0, z1, n0, n1): the plane's axes and its normal
+    box = (lambda b: b) if plane == "yz" else (lambda b: (b[4], b[5], b[2], b[3], b[0], b[1]))
+    cut = [p for p in parts if box(part_box_yz(p))[4] - 1e-9 <= x0 <= box(part_box_yz(p))[5] + 1e-9]
     if not cut:
-        raise ValueError(f"no part crosses the plane x = {x0:g} nm")
-    boxes = np.array([part_box_yz(p)[:4] for p in cut])
+        raise ValueError(f"no part crosses the plane {'x' if plane == 'yz' else 'y'} = {x0:g} nm")
+    boxes = np.array([box(part_box_yz(p))[:4] for p in cut])
     y0, y1 = boxes[:, 0].min() - margin, boxes[:, 1].max() + margin
     z0, z1 = boxes[:, 2].min() - margin, boxes[:, 3].max() + margin
     # an even number of cells each way: the centre lines are grid lines (symmetric meshes)
@@ -207,7 +223,7 @@ def rasterise(model, x0=None, h=0.25, margin=0.0, max_nodes=250_000):
     cell_part = np.full(Yc.shape, -1)
     keep = []
     for k, part in enumerate(cut):
-        m = part_mask(part, x0, Yc, Zc)
+        m = part_mask_xyz(part, x0, Yc, Zc) if plane == "yz" else part_mask_xyz(part, Yc, x0, Zc)
         if m.any():
             cell_part[m] = k          # later parts win where parts overlap, as drawn in the app
             keep.append(k)
@@ -223,4 +239,4 @@ def rasterise(model, x0=None, h=0.25, margin=0.0, max_nodes=250_000):
         d = part.get("doping")
         if d:
             cell_doping[m] = d["conc"] * (1 if d["type"] == "n" else -1 if d["type"] == "p" else 0)
-    return CrossSection(float(x0), y, z, cell_part, cut, mats, cell_material, cell_doping)
+    return CrossSection(float(x0), y, z, cell_part, cut, mats, cell_material, cell_doping, plane)

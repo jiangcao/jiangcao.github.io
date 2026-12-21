@@ -1,7 +1,8 @@
-// Conforming triangle mesh of a cross-section x = x0 through the whole device, for the
-// Schrödinger–Poisson solver. Same element-size settings as Mesh 1 (size, curvature factor,
-// growth rate, relaxation), plus a finer cap in the semiconductors and at least a few
-// elements across thin layers.
+// Conforming triangle mesh of a cut through the whole device, for the Schrödinger–Poisson
+// solver: the cross-section x = x0 (plane 'yz'), or the longitudinal cut y = y0 from source to
+// drain (plane 'xz'; coordinates (x, z), returned in pts as (u, v) pairs like (y, z)). Same
+// element-size settings as Mesh 1 (size, curvature factor, growth rate, relaxation), plus a
+// finer cap in the semiconductors and at least a few elements across thin layers.
 //
 //  1. Outlines: every part that crosses the plane contributes its exact cut outline as line
 //     and arc pieces in the (y, z) plane (parts along x: their cross-section; parts along y or
@@ -78,46 +79,79 @@ function movePiece(pc, dx, dy) {
 const dot3 = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
 
 /**
- * The cut of one part by the plane x = x0: { loops (pieces in y, z), inside(y, z) } or null.
+ * The planes the solver can cut: the cross-section x = x0 (coordinates (y, z), carriers free
+ * along x) and the longitudinal cut y = y0 from source to drain (coordinates (x, z), carriers
+ * free along y). n: index of the normal axis; u, v: indices of the plane's coordinates.
  */
-function cutOfPart(part, x0) {
+export const PLANES = {
+  yz: { n: 0, u: 1, v: 2, normal: 'x', axes: ['y', 'z'] },
+  xz: { n: 1, u: 0, v: 2, normal: 'y', axes: ['x', 'z'] },
+};
+
+/** A piece of a part's section (local a, b) in the plane's (u, v): u = cu + M00 a + M01 b, ... */
+function mapPiece(pc, M, cu, cv) {
+  if (pc.line) {
+    const [a0, b0, a1, b1] = pc.line;
+    return { line: [cu + M[0][0] * a0 + M[0][1] * b0, cv + M[1][0] * a0 + M[1][1] * b0,
+      cu + M[0][0] * a1 + M[0][1] * b1, cv + M[1][0] * a1 + M[1][1] * b1] };
+  }
+  const [ca, cb, r, t0, t1] = pc.arc;
+  const phi = Math.atan2(M[1][0], M[0][0]);        // direction of the local a axis
+  const det = M[0][0] * M[1][1] - M[0][1] * M[1][0];
+  const center = [cu + M[0][0] * ca + M[0][1] * cb, cv + M[1][0] * ca + M[1][1] * cb];
+  // a rotation turns every angle by phi; a reflection maps the angle t to phi - t
+  return det > 0 ? { arc: [...center, r, t0 + phi, t1 + phi] } : { arc: [...center, r, phi - t0, phi - t1] };
+}
+
+/**
+ * The cut of one part by the plane (x = x0 for 'yz', y = x0 for 'xz'):
+ * { loops (pieces in the plane's (u, v)), inside(u, v) } or null.
+ */
+function cutOfPart(part, x0, plane = 'yz') {
+  const P = PLANES[plane];
   const p = part.params;
   const f = frameOf(part);
   const [, , hc] = localHalf(part);
   const loops = sectionLoops(part);
-  if (f.c[0] !== 0) {
-    // along x: the cut is the section itself, at (cy, cz); a = y - cy, b = z - cz
-    if (Math.abs(x0 - p.cx) > hc + 1e-9) return null;
-    const moved = loops.map((l) => l.map((pc) => movePiece(pc, p.cy, p.cz)));
+  const C = [p.cx, p.cy, p.cz];
+  const d = x0 - C[P.n];
+  if (f.c[P.n] !== 0) {
+    // the part runs along the normal: the cut is its section, mapped into (u, v)
+    if (Math.abs(d) > hc + 1e-9) return null;
+    const M = [[f.a[P.u], f.b[P.u]], [f.a[P.v], f.b[P.v]]];
+    const moved = loops.map((l) => l.map((pc) => mapPiece(pc, M, C[P.u], C[P.v])));
     const polys = moved.map((l) => samplePieces(l, Math.PI / 90));
     return { loops: moved, inside: (y, z) => inPolys(y, z, polys) };
   }
-  // along y or z: the plane cuts the section along the line a = const; each interval of b
-  // where that line is inside the section becomes a rectangle (extent L along c).
-  const a0 = dot3(f.a, [x0 - p.cx, 0, 0]);
-  const polys = loops.map((l) => samplePieces(l, Math.PI / 180));
+  // the plane cuts the section along a line where the local axis along the normal (a or b)
+  // is constant; each interval of the other local axis (w) inside the section becomes a
+  // rectangle that extends along the part's axis c
+  const alongA = f.a[P.n] !== 0;
+  const s0 = (alongA ? f.a[P.n] : f.b[P.n]) * d;    // the constant local coordinate
+  const polys = loops.map((l) => samplePieces(l, Math.PI / 180).map(([a, b]) => (alongA ? [a, b] : [b, a])));
   const cuts = [];
   for (const poly of polys) {
     for (let i = 0; i < poly.length; i++) {
       const [x1, y1] = poly[i];
       const [x2, y2] = poly[(i + 1) % poly.length];
-      if ((x1 > a0) !== (x2 > a0)) cuts.push(y1 + ((a0 - x1) * (y2 - y1)) / (x2 - x1));
+      if ((x1 > s0) !== (x2 > s0)) cuts.push(y1 + ((s0 - x1) * (y2 - y1)) / (x2 - x1));
     }
   }
   cuts.sort((u, v) => u - v);
   const rects = [];
   for (let i = 0; i + 1 < cuts.length; i += 2) if (cuts[i + 1] - cuts[i] > 1e-6) rects.push([cuts[i], cuts[i + 1]]);
   if (!rects.length) return null;
-  // world (y, z) of local (b, c): b and c map onto y and z (one of them is x-free)
-  const toYZ = (b, c) => {
-    const w = [0, 1, 2].map((k) => f.b[k] * b + f.c[k] * c);
-    return [p.cy + w[1], p.cz + w[2]];
+  const fw = alongA ? f.b : f.a;
+  // plane coordinates of local (w, c)
+  const toUV = (w, c) => {
+    const W = [0, 1, 2].map((k) => fw[k] * w + f.c[k] * c);
+    return [C[P.u] + W[P.u], C[P.v] + W[P.v]];
   };
-  const boxes = rects.map(([b0, b1]) => {
-    const P = [toYZ(b0, -hc), toYZ(b1, -hc), toYZ(b1, hc), toYZ(b0, hc)];
-    const ys = P.map((q) => q[0]);
-    const zs = P.map((q) => q[1]);
-    return [Math.min(...ys), Math.max(...ys), Math.min(...zs), Math.max(...zs)];
+  const boxes = rects.map(([w0, w1]) => {
+    const Q = [toUV(w0, -hc), toUV(w1, -hc), toUV(w1, hc), toUV(w0, hc)];
+    const us = Q.map((q) => q[0]);
+    const vs = Q.map((q) => q[1]);
+    return [Math.min(...us), Math.max(...us), Math.min(...vs), Math.max(...vs)];
   });
   return {
     loops: boxes.map(([ylo, yhi, zlo, zhi]) => polyPieces([[ylo, zlo], [yhi, zlo], [yhi, zhi], [ylo, zhi]])),
@@ -137,17 +171,21 @@ function inPolys(x, y, polys) {
   return c;
 }
 
-/** Cut through the channel: a part named channel / sheet / fin / wire, else the gates' centre. */
-export function defaultCut(parts) {
+/**
+ * Cut through the channel: a part named channel / sheet / fin / wire, else the gates' centre.
+ * The cross-section ('yz') at the channel's x, the longitudinal cut ('xz') at its y.
+ */
+export function defaultCut(parts, plane = 'yz') {
+  const k = PLANES[plane].n;
   const vis = parts.filter((p) => p.visible !== false);
   for (const key of ['channel', 'sheet', 'fin', 'wire']) {
     const hits = vis.filter((p) => p.name.toLowerCase().includes(key));
-    if (hits.length) return hits.reduce((s, p) => s + p.params.cx, 0) / hits.length;
+    if (hits.length) return hits.reduce((s, p) => s + [p.params.cx, p.params.cy, p.params.cz][k], 0) / hits.length;
   }
   const gates = vis.filter((p) => p.name.toLowerCase().includes('gate'));
   const pool = gates.length ? gates : vis;
   const boxes = pool.map(partBox);
-  return (Math.min(...boxes.map((b) => b.min[0])) + Math.max(...boxes.map((b) => b.max[0]))) / 2;
+  return (Math.min(...boxes.map((b) => b.min[k])) + Math.max(...boxes.map((b) => b.max[k]))) / 2;
 }
 
 // ---------------------------------------------------------------- piece geometry
@@ -300,7 +338,7 @@ function arrangement(pieces, tol) {
 // ---------------------------------------------------------------- the mesher
 
 /**
- * Conforming triangle mesh of the cut x = x0.
+ * Conforming triangle mesh of the cut x = x0 (opts.plane 'yz') or y = x0 ('xz').
  * opts: { h, cf, growth, relax } (Mesh 1 settings), hq: largest element in semiconductors,
  * isSemi(part) / isCond(part): true for semiconductor / metal parts, layers: elements across thin
  * layers (default 3), symmetry: reduce the mesh by screening and symmetry (default true),
@@ -310,17 +348,18 @@ function arrangement(pieces, tol) {
  */
 export function meshCut(model, x0, opts) {
   const { h, cf = 0.4, growth = 1.5, relax = 8, hq = 0.4, isSemi = () => false, isCond = () => false, layers = 3,
-    symmetry = true, radial = false } = opts;
+    symmetry = true, radial = false, plane = 'yz' } = opts;
+  if (!PLANES[plane]) throw new Error(`Unknown cut plane "${plane}"`);
   const G = Math.max(1.01, growth);
   const g = G - 1;
   const parts = [];
   const cuts = [];
   for (const part of model.parts) {
     if (part.visible === false) continue;
-    const c = cutOfPart(part, x0);
+    const c = cutOfPart(part, x0, plane);
     if (c) { parts.push(part); cuts.push(c); }
   }
-  if (!parts.length) throw new Error(`No object crosses the plane x = ${x0} nm.`);
+  if (!parts.length) throw new Error(`No object crosses the plane ${PLANES[plane].normal} = ${x0} nm.`);
 
   // outlines and the box around them
   const raw = [];
@@ -659,7 +698,7 @@ export function meshCut(model, x0, opts) {
   const nt = tr.length / 3;
   const factor = nrot ? 2 * nrot : (sym.y ? 2 : 1) * (sym.z ? 2 : 1);
   return {
-    x0, pts, tris: tr, part: lab,
+    x0, plane, pts, tris: tr, part: lab,
     parts: parts.map((p) => p.id), box: fullBox,
     nv: pts.length / 2, nt, qmin, qavg: tris.length ? qsum / (tris.length / 3) : 0, iters, h, hq,
     symmetry: {

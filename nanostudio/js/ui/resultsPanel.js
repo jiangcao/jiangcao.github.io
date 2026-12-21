@@ -3,7 +3,7 @@
 // sweep, capacitance and carrier density against gate voltage.
 import { h } from '../util.js';
 import { MATERIAL_MAP } from '../materials.js';
-import { decodeArray } from '../study.js';
+import { decodeArray, planeNames } from '../study.js';
 import { drawMesh, drawLines, tooltip, SERIES, fmtTick } from './charts.js';
 
 const QUANTITIES = [
@@ -56,7 +56,8 @@ export class ResultsPanel {
     const zb = (label, title, onclick) => h('button', { class: 'zbtn', type: 'button', title, onclick }, label);
     this.zoomReset = zb('Reset', 'Show all (double-click the plot)', () => this.setDispView(null));
     this.band = h('div', { class: 'zoom-band', hidden: true });
-    this.dispBox = h('div', { class: 'res-plot' }, h('div', { class: 'res-title' }, 'Subbands E(kₓ)',
+    this.dispTitle = h('span', null, 'Subbands E(kₓ)');
+    this.dispBox = h('div', { class: 'res-plot' }, h('div', { class: 'res-title' }, this.dispTitle,
       h('span', { class: 'zoom-tools' },
         zb('+', 'Zoom in', () => this.zoomBy(1 / 1.5)), zb('−', 'Zoom out', () => this.zoomBy(1.5)), this.zoomReset,
         h('span', { class: 'zoom-hint' }, 'scroll: zoom (Shift: energy only) · drag: box · Shift-drag: pan · double-click: all'))),
@@ -257,7 +258,8 @@ export class ResultsPanel {
   }
 
   meshArgs(g) {
-    return { pts: g.pts, tris: g.tris, triMat: g.triMat, triPart: g.triPart, matColors: g.colors, cache: g };
+    return { pts: g.pts, tris: g.tris, triMat: g.triMat, triPart: g.triPart, matColors: g.colors, cache: g, labels: g.names.axes,
+      stretch: g.plane === 'xz' ? 6 : 1 };
   }
 
   decoded(key, obj) {
@@ -277,7 +279,7 @@ export class ResultsPanel {
       const tris = this.decoded('tris', M.tris).data;
       const triMat = this.decoded('tmat', M.tri_mat).data;
       const triPart = this.decoded('tpart', M.tri_part).data;
-      g = { pts, tris, triMat, triPart, materials: M.materials, nv: pts.length / 2, nt: tris.length / 3, x0: M.x };
+      g = { pts, tris, triMat, triPart, materials: M.materials, nv: pts.length / 2, nt: tris.length / 3, x0: M.x, plane: r.device.plane };
     } else {
       const m = this.store.cutMesh;
       const parts = m.parts.map((id) => this.store.part(id));
@@ -287,8 +289,10 @@ export class ResultsPanel {
       g = {
         pts: Float32Array.from(m.pts), tris: Int32Array.from(m.tris), triPart,
         triMat: triPart.map((k) => (k >= 0 ? partMat[k] : -1)), materials, nv: m.nv, nt: m.nt, x0: m.x0, qmin: m.qmin,
+        plane: m.plane,
       };
     }
+    g.names = planeNames(g.plane);
     g.colors = g.materials.map((m) => MATERIAL_MAP[m]?.color || '#bbbbbb');
     const semi = new Set(g.materials.map((m, i) => (MATERIAL_MAP[m]?.category === 'semiconductor' ? i : -1)).filter((i) => i >= 0));
     g.full = bbox(g.pts, g.tris, () => true);
@@ -311,7 +315,7 @@ export class ResultsPanel {
     const q = this.quantity;
     if (!r) {
       // mesh preview: no solution yet
-      this.summary.textContent = `Mesh of the cut at x = ${fmtTick(+g.x0.toFixed(3))} nm: ${g.nv.toLocaleString()} vertices, `
+      this.summary.textContent = `Mesh of the ${g.names.title} at ${g.names.normal} = ${fmtTick(+g.x0.toFixed(3))} nm: ${g.nv.toLocaleString()} vertices, `
         + `${g.nt.toLocaleString()} triangles, worst quality ${g.qmin.toFixed(2)}. Press Compute to solve on it.`;
       this.summary.classList.remove('warn');
       this.cvBox.hidden = this.nBox.hidden = this.dispBox.hidden = true;
@@ -322,8 +326,9 @@ export class ResultsPanel {
     this.dispBox.hidden = false;
     const p = this.pt;
     const bi = this.point < 0 ? r.points.length - 1 : this.point;
-    const line = Object.entries(p.line_density).map(([c, v]) => `${fmtTick(+v.toPrecision(3))} ${c === 'electron' ? 'electrons' : 'holes'}/nm`).join(', ');
-    this.summary.textContent = `x = ${fmtTick(+g.x0.toFixed(3))} nm · ${g.nv.toLocaleString()} vertices · V_g = ${fmtTick(p.gate_voltage)} V · ${line} · `
+    const line = Object.entries(p.line_density).map(([c, v]) => `${fmtTick(+v.toPrecision(3))} ${c === 'electron' ? 'electrons' : 'holes'} ${g.names.per}`).join(', ');
+    this.dispTitle.textContent = `Subbands E(${g.names.k})`;
+    this.summary.textContent = `${g.names.normal} = ${fmtTick(+g.x0.toFixed(3))} nm · ${g.nv.toLocaleString()} vertices · V_g = ${fmtTick(p.gate_voltage)} V · ${line} · `
       + `${p.converged ? `converged in ${p.iterations} iterations` : `NOT converged after ${p.iterations} iterations`} · ${p.seconds} s`;
     this.summary.classList.toggle('warn', !p.converged);
 
@@ -373,7 +378,7 @@ export class ResultsPanel {
       });
     }
     this.dispHover = drawLines(this.dispCanvas, series, {
-      xlabel: 'kₓ (nm⁻¹)', ylabel: 'E − E_F (eV)', hline: { y: 0, label: 'E_F' },
+      xlabel: `${this.geometry().names.k} (nm⁻¹)`, ylabel: 'E − E_F (eV)', hline: { y: 0, label: 'E_F' },
       legend: legend.length > 1 ? legend.slice(0, 6) : [], view: this.dispView,
     });
     this.zoomReset.disabled = !this.dispView;
@@ -396,7 +401,7 @@ export class ResultsPanel {
         ns.push({ name: CARRIER_LABEL[c], color: SERIES[k], x: r.cv.V, y, markers: true });
         leg.push({ name: CARRIER_LABEL[c], color: SERIES[k] });
       });
-      this.nHover = drawLines(this.nCanvas, ns, { xlabel: 'V_g (V)', ylabel: 'carriers / nm', ylog: true, legend: leg.length > 1 ? leg : [] });
+      this.nHover = drawLines(this.nCanvas, ns, { xlabel: 'V_g (V)', ylabel: `carriers ${this.geometry().names.per}`, ylog: true, legend: leg.length > 1 ? leg : [] });
     }
   }
 
@@ -410,14 +415,15 @@ export class ResultsPanel {
       if (field && Number.isFinite(hit.value)) {
         val = q === 'psi' ? '' : `<br><b>${esc(fmtTick(+hit.value.toPrecision(4)))}</b> ${esc(unit)}`;
       }
-      tip.show(hit.px, hit.py, `y ${hit.y.toFixed(2)} nm, z ${hit.z.toFixed(2)} nm<br>${esc(mat)}${val}`);
+      const [la, lb] = g.names.axes;
+      tip.show(hit.px, hit.py, `${la} ${hit.y.toFixed(2)} nm, ${lb} ${hit.z.toFixed(2)} nm<br>${esc(mat)}${val}`);
       return;
     }
     const fn = { disp: this.dispHover, cv: this.cvHover, n: this.nHover }[key];
     const r = fn?.(e.clientX, e.clientY);
     if (!r) return tip.hide();
     const txt = key === 'disp'
-      ? `${esc(r.s.name)}<br>kₓ ${esc(r.x.toFixed(3))} nm⁻¹, <b>${esc(fmtMeV(r.y))}</b>`
+      ? `${esc(r.s.name)}<br>${esc(this.geometry().names.k)} ${esc(r.x.toFixed(3))} nm⁻¹, <b>${esc(fmtMeV(r.y))}</b>`
       : key === 'cv' ? `V_g ${esc(fmtTick(r.x))} V<br><b>${esc(fmtTick(+r.y.toPrecision(3)))}</b> aF/nm`
         : `${esc(r.s.name)}, V_g ${esc(fmtTick(r.x))} V<br><b>${esc(fmtTick(+r.y.toPrecision(3)))}</b> /nm`;
     tip.show(r.px, r.py, txt);

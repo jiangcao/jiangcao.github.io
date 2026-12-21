@@ -25,9 +25,10 @@ class TriMesh:
     tri_doping: np.ndarray     # (m,) net donors - acceptors, cm^-3
     materials: list            # material ids
     parts: list                # the model parts the cut goes through
-    x0: float = 0.0
+    x0: float = 0.0            # position of the plane along its normal (x, or y for 'xz')
     source: str = "app"
     info: dict = field(default_factory=dict)
+    plane: str = "yz"          # 'yz': cross-section (vertices (y, z)); 'xz': longitudinal (x, z)
 
     def __post_init__(self):
         self.pts = np.asarray(self.pts, float)
@@ -80,7 +81,8 @@ class TriMesh:
 
         return dict(pts=_b64(self.pts), tris=_b64i(self.tris), tri_mat=_b64i(self.tri_mat),
                     tri_part=_b64i(self.tri_part), materials=self.materials,
-                    parts=[p["name"] for p in self.parts], x=self.x0, source=self.source, info=self.info)
+                    parts=[p["name"] for p in self.parts], x=self.x0, source=self.source, info=self.info,
+                    plane=self.plane)
 
 
 def _b64i(a):
@@ -101,8 +103,11 @@ def from_app(mesh, model):
         lab = np.asarray(mesh["part"], np.int64)
         ids = [str(i) for i in mesh["parts"]]
         x0 = float(mesh["x0"])
+        plane = str(mesh.get("plane", "yz"))
     except (KeyError, TypeError, ValueError) as e:
         raise ModelError(f"the cross-section mesh is malformed ({e})") from None
+    if plane not in ("yz", "xz"):
+        raise ModelError("the cut mesh's plane must be 'yz' or 'xz'")
     if not (0 < len(pts) <= MAX_VERTICES) or len(tris) == 0 or len(lab) != len(tris):
         raise ModelError("the cross-section mesh is empty, too large or inconsistent")
     if not np.all(np.isfinite(pts)) or tris.min() < 0 or tris.max() >= len(pts):
@@ -120,7 +125,7 @@ def from_app(mesh, model):
     part_mat = np.array([mindex[p["material"]] for p in parts] + [-1])
     part_dop = np.array([_net_doping(p) for p in parts] + [0.0])
     return TriMesh(pts, tris, part_mat[lab], lab, part_dop[lab], mats, parts, x0, "app",
-                   {"qmin": mesh.get("qmin"), "h": mesh.get("h"), "hq": mesh.get("hq")})
+                   {"qmin": mesh.get("qmin"), "h": mesh.get("h"), "hq": mesh.get("hq")}, plane)
 
 
 def _net_doping(part):
@@ -147,7 +152,7 @@ def grid_mesh(cs):
     tris = np.concatenate([t1.reshape(-1, 3), t2.reshape(-1, 3)])
     rep = lambda v: np.concatenate([v.ravel(), v.ravel()])  # noqa: E731
     return TriMesh(pts, tris, rep(cs.cell_material), rep(cs.cell_part), rep(cs.cell_doping),
-                   list(cs.materials), list(cs.parts), cs.x0, "grid", {"h": cs.h[0]})
+                   list(cs.materials), list(cs.parts), cs.x0, "grid", {"h": cs.h[0]}, getattr(cs, "plane", "yz"))
 
 
 def box_mesh(Ly, Lz, h, cell_index=None, y0=0.0, z0=0.0):

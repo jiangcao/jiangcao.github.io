@@ -9,7 +9,7 @@ import { previewSvg } from './sketcher.js';
 import { TEMPLATES } from '../templates.js';
 import { SIZE_PRESETS, elementSize, sweepLayers, meshSettings } from '../mesher.js';
 import { displayColor, dopingColor, qualityColor } from '../colors.js';
-import { CARRIERS, ELECTRON_MODELS, HOLE_MODELS, ORIENTATIONS, sweepVoltages, semiconductorSize } from '../study.js';
+import { CARRIERS, ELECTRON_MODELS, HOLE_MODELS, ORIENTATIONS, sweepVoltages, semiconductorSize, planeNames } from '../study.js';
 import { PHYSICS_TYPES } from '../physics.js';
 import { kpView } from './kpEditor.js';
 
@@ -708,9 +708,16 @@ export class Settings {
         this.btn('Results', () => this.actions.showResults(), { icon: 'results', disabled: !s.results })),
       h('div', { class: 'pad' }, this.solverCallout()),
       this.sec('Label', this.field('Name', name)),
-      this.sec('Cross-section',
-        autoNum('cut', 'nm', 'Position x', 'through the channel'),
-        h('p', { class: 'note' }, 'The plane x = const across the transport direction where the device is cut. Carriers move freely along x.')),
+      this.sec('Cut',
+        this.field('Plane', this.seg([['yz', 'Cross-section y–z'], ['xz', 'Source to drain x–z']], st.plane || 'yz',
+          (v) => s.setPhysicsSettings(ph.id, { plane: v, cut: 'auto' }))),
+        autoNum('cut', 'nm', st.plane === 'xz' ? 'Position y' : 'Position x', 'through the channel'),
+        h('p', { class: 'note' }, st.plane === 'xz'
+          ? 'The plane y = const along the channel, from the source contact to the drain contact: it shows the gate potential, '
+            + 'the source and drain barriers and the confinement across the channel. The device is taken as uniform along y '
+            + '(carriers move freely along y), which is exact for wide sheets and double gates and a slab approximation for a narrow wire. '
+            + 'Source and drain contacts are ohmic and hold the potential at which their semiconductor is neutral (equilibrium, no drain bias).'
+          : 'The plane x = const across the transport direction where the device is cut. Carriers move freely along x.')),
       this.sec('Bias',
         this.field('Sweep', this.seg([['off', 'Single point'], ['on', 'Gate sweep']], st.sweep ? 'on' : 'off', (v) => s.setPhysicsSettings(ph.id, { sweep: v === 'on' }))),
         st.sweep ? this.field('From V_g', this.num(st.vgStart, set('vgStart'), 'sp-vg0'), 'V') : null,
@@ -763,6 +770,7 @@ export class Settings {
     }
     const p = r.points[r.points.length - 1];
     const d = r.device;
+    const pn = planeNames(d.plane);
     const rows = [];
     for (const [c, sb] of Object.entries(p.subbands)) {
       for (const v of sb.valleys) {
@@ -773,22 +781,24 @@ export class Settings {
       }
     }
     return [
-      this.head(ICONS.results, 'Results', `${s.results.name || 'Physics'} · x = ${fmtNum(d.x)} nm, ${p.converged ? 'converged' : 'not converged'}`),
+      this.head(ICONS.results, 'Results', `${s.results.name || 'Physics'} · ${pn.normal} = ${fmtNum(d.x)} nm, ${p.converged ? 'converged' : 'not converged'}`),
       h('div', { class: 'btn-row pad' }, this.btn('Show Plots', () => this.actions.showResults(), { icon: 'results', cls: 'primary' }),
         this.btn('Export H, S (.npz)', () => this.actions.exportMatrices(-1), { icon: 'npz', title: 'Sparse Hamiltonian and overlap matrices of the last bias point' })),
       this.sec('Solution', this.table(null, [
         ['Gate voltage', `${p.gate_voltage} V`],
-        ...Object.entries(p.line_density).map(([c, v]) => [c === 'electron' ? 'Electrons per length' : 'Holes per length', `${fmtNum(v)} nm⁻¹`]),
+        ['Cut', `${pn.title} (${pn.axes.join('–')})`],
+        ...Object.entries(p.line_density).map(([c, v]) => [`${c === 'electron' ? 'Electrons' : 'Holes'} ${d.plane === 'xz' ? 'per width' : 'per length'}`, `${fmtNum(v)} nm⁻¹`]),
         ['Iterations', `${p.iterations}${p.converged ? '' : ' (not converged)'}`],
         ['Mesh', `${fmtInt(d.vertices)} vertices, ${fmtInt(d.triangles)} triangles`],
-        ...(d.symmetry?.ops?.length ? [['Symmetry', `${d.symmetry.ops.map((o) => (/^C\d+$/.test(o) && o !== 'C2' ? `${o.slice(1)}-fold rotation` : o)).join(', ')}: `
+        ...(d.symmetry?.ops?.length ? [['Symmetry', `${d.symmetry.ops.map((o) => (/^C\d+$/.test(o) && o !== 'C2' ? `${o.slice(1)}-fold rotation`
+          : o === 'My' ? `mirror ${pn.axes[0]}` : o === 'Mz' ? `mirror ${pn.axes[1]}` : o)).join(', ')}: `
           + `Poisson ${fmtInt(d.symmetry.poisson[0])} → ${fmtInt(d.symmetry.poisson[1])} unknowns`]] : []),
         ...Object.entries(d.edited_kp || {}).map(([c, m]) => [`Edited k·p (${c}s)`, m.join(', ')]),
         ...Object.entries(d.unknowns).map(([c, n]) => [`Unknowns (${c}s)`, fmtInt(n)]),
         ['Temperature', `${d.temperature} K`],
         ['Solve time', `${p.seconds} s`],
       ].map(([a, b]) => h('tr', null, h('td', null, a), h('td', null, b))))),
-      this.sec('Subbands at kₓ = 0', this.table(['', 'Valley / model', '#', 'E − E_F (meV)', 'm* (m₀)'], rows, 'subbands')),
+      this.sec(`Subbands at ${pn.k} = 0`, this.table(['', 'Valley / model', '#', 'E − E_F (meV)', 'm* (m₀)'], rows, 'subbands')),
       p.converged ? null : h('div', { class: 'pad' }, h('div', { class: 'callout warn' },
         'The self-consistent loop did not converge. Try a smaller voltage step (a sweep), a coarser grid, or fewer subbands.')),
     ];

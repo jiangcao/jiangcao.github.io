@@ -129,21 +129,42 @@ def orbits(perms, n):
     return inv, reps, size
 
 
-def band_action(bands, op):
+_AXIS = {"x": 0, "y": 1, "z": 2}
+
+
+def _world(op, axes):
+    """(3x3 action on device-frame vectors, 2x2 action on spin) of an operation of the cut whose
+    coordinates (u, v) and free direction are the device axes `axes` (e.g. ('y', 'z', 'x'))."""
+    A = _geometry(op)[0]
+    iu, iv, _ = (_AXIS[a] for a in axes)
+    Q = np.eye(3)
+    Q[np.ix_([iu, iv], [iu, iv])] = A
+    eu, ev = np.eye(3)[iu], np.eye(3)[iv]
+    sig = lambda n: sum(n[k] * _SIGMA["xyz"[k]] for k in range(3))   # noqa: E731
+    if op in MIRRORS:
+        # a mirror is inversion (no effect on spin) times a rotation by pi about its normal
+        return Q, -1j * sig(eu if op == "My" else ev)
+    th = math.pi if op == "C2" else 2 * math.pi / _order(op)
+    n = np.cross(eu, ev)                       # the rotation turns u towards v: about u x v
+    return Q, math.cos(th / 2) * np.eye(2) - 1j * math.sin(th / 2) * sig(n)
+
+
+def band_action(bands, op, axes=("y", "z", "x")):
     """Unitary action of a symmetry operation on the band basis, or None if the basis is unknown.
 
     Spinless single bands: the identity. Cartesian basis S, X, Y, Z (x spin, spin-major order,
-    labels such as 'X+'): orbitals as a polar vector (Y, Z turn with the operation), spin turned
-    by the operation's rotation. The |J, mJ> basis of the 4-band model: projected from the
-    6-band one."""
-    A, Us = _geometry(op)
+    labels such as 'X+'): orbitals as a polar vector (those in the plane of the cut turn with
+    the operation), spin turned by the operation's rotation. The |J, mJ> basis of the 4-band
+    model: projected from the 6-band one. axes: the device axes of the cut's coordinates (u, v)
+    and of the free direction: ('y', 'z', 'x') for a cross-section, ('x', 'z', 'y') for the
+    longitudinal cut."""
     bands = tuple(bands)
     if len(bands) == 1:
         return np.eye(1, dtype=complex)
     if bands == ("3/2", "1/2", "-1/2", "-3/2"):
         from .kp.models import j_basis
 
-        U6 = band_action(("X+", "Y+", "Z+", "X-", "Y-", "Z-"), op)
+        U6 = band_action(("X+", "Y+", "Z+", "X-", "Y-", "Z-"), op, axes)
         U32, _ = j_basis()
         return U32.conj().T @ U6 @ U32
     orb = [b[:-1] for b in bands]
@@ -154,17 +175,16 @@ def band_action(bands, op):
     if orb[:norb] != orb[norb:] or spins != ["+"] * norb + ["-"] * norb:
         return None
     orb = orb[:norb]
+    Q, Us = _world(op, axes)
     U_orb = np.zeros((norb, norb), complex)
-    yz = {"Y": 0, "Z": 1}
     for i, o in enumerate(orb):
-        if o in ("S", "X"):
-            U_orb[i, i] = 1
-            continue
-        for j, p in enumerate(orb):
-            if p in yz:
-                U_orb[i, j] = A[yz[o], yz[p]]
+        for j, q in enumerate(orb):
+            if o == "S" or q == "S":
+                U_orb[i, j] = 1.0 if o == q else 0.0
+            else:
+                U_orb[i, j] = Q[_AXIS[o.lower()], _AXIS[q.lower()]]
     if not np.allclose(U_orb.conj().T @ U_orb, np.eye(norb)):
-        return None                                   # Y without Z (or the reverse) under a rotation
+        return None                                   # an orbital turns into one that is not in the basis
     return np.kron(Us, U_orb)
 
 
@@ -201,10 +221,10 @@ def rotation_subgroups(op):
     return [(f"C{d}", n // d) for d in sorted((d for d in range(3, n + 1) if n % d == 0), reverse=True)]
 
 
-def valley_set_keeps(Ds, gs, bands, op, perm, rtol=1e-9):
+def valley_set_keeps(Ds, gs, bands, op, perm, axes=("y", "z", "x"), rtol=1e-9):
     """True if the operation maps every valley's H(k_x) onto that of a valley of the same
     degeneracy (itself, or another one: C4 swaps silicon's valleys along y and z)."""
-    U = band_action(bands, op)
+    U = band_action(bands, op, axes)
     if U is None or U.shape[0] != Ds[0].nb:
         return False
     O = _operator(perm, U)
@@ -244,7 +264,7 @@ class ValleySymmetry:
         return sum(b.B.shape[0] for b in self.blocks[:1]) / max(1, max(b.B.shape[1] for b in self.blocks))
 
 
-def valley_blocks(D, active_perm, tables_bands, cache=None):
+def valley_blocks(D, active_perm, tables_bands, cache=None, axes=("y", "z", "x")):
     """Symmetry blocks of one valley's discretised Hamiltonian D, or None.
 
     active_perm: {op: permutation of the active nodes}; tables_bands: band labels of its tables;
@@ -254,7 +274,7 @@ def valley_blocks(D, active_perm, tables_bands, cache=None):
     acts = {}
 
     def test(op, perm):
-        U = band_action(tables_bands, op)
+        U = band_action(tables_bands, op, axes)
         if U is None or U.shape[0] != nb:
             return False
         O = _operator(perm, U)
@@ -272,11 +292,11 @@ def valley_blocks(D, active_perm, tables_bands, cache=None):
         return None
     real = nb == 1 and all(not np.iscomplexobj(M.data) or not np.any(M.data.imag) for M in (D.H0, D.H1, D.H2))
     if cache is not None:
-        key = (nb, real, tuple(sorted((op, U.tobytes()) for op, (_, U, _) in acts.items())))
+        key = (nb, real, tuple(axes), tuple(sorted((op, U.tobytes()) for op, (_, U, _) in acts.items())))
         if key not in cache:
-            cache[key] = _choose(acts, nb, D, real)
+            cache[key] = _choose(acts, nb, D, real, axes)
         return cache[key]
-    return _choose(acts, nb, D, real)
+    return _choose(acts, nb, D, real, axes)
 
 
 def _frac(j2):
@@ -284,9 +304,10 @@ def _frac(j2):
     return str(j2 // 2) if j2 % 2 == 0 else f"{j2}/2"
 
 
-def _choose(acts, nb, D, real):
+def _choose(acts, nb, D, real, axes=("y", "z", "x")):
     """Blocks from the highest rotation (and a mirror that pairs m with -m), or a mirror alone."""
     memo = {}
+    ax = {"My": axes[0], "Mz": axes[1]}       # the cut's mirrors, named by the device axis they flip
     rots = sorted((_order(op) for op in acts if op.startswith("C")), reverse=True)
     mir = next((op for op in ("My", "Mz") if op in acts), None)
     n_nodes = D.size // nb
@@ -294,8 +315,8 @@ def _choose(acts, nb, D, real):
         O, U, _ = acts[mir]
         spin = np.allclose(U @ U, -np.eye(nb))
         mus = (1j, -1j) if spin else (1, -1)
-        axis = mir[1]
-        targets = [(dict(gen=mir, lam=mu), f"{mir} = {'+' if np.imag(mu) > 0 else '-'}i" if spin
+        axis = ax[mir]
+        targets = [(dict(gen=mir, lam=mu), f"M{axis} = {'+' if np.imag(mu) > 0 else '-'}i" if spin
                     else f"{axis}-{'even' if mu > 0 else 'odd'}", None) for mu in mus]
         return ValleySymmetry(ops=sorted(acts), blocks=[_build(acts, t, lab, part, D, memo) for t, lab, part in targets])
     n = rots[0]
@@ -322,7 +343,7 @@ def _choose(acts, nb, D, real):
             if lam.imag < 0:
                 continue                          # the partner of +|m|
             if n == 2:
-                name += f", and its {mir} image" if mir else ", and its complex conjugate"
+                name += f", and its M{ax[mir]} image" if mir else ", and its complex conjugate"
             else:
                 name = name.replace("= ", "= ±")
             if mir and not spin:
@@ -336,13 +357,13 @@ def _choose(acts, nb, D, real):
                 if n == 2:
                     other = "Mz" if mir == "My" else "My"
                     par = {mir: mu, other: mu * int(round(lam.real))}
-                    lab = ", ".join(f"{o[1]}-{'even' if par[o] > 0 else 'odd'}" for o in ("My", "Mz"))
+                    lab = ", ".join(f"{ax[o]}-{'even' if par[o] > 0 else 'odd'}" for o in ("My", "Mz"))
                 else:
-                    lab = f"{name}, {mir[1]}-{'even' if mu > 0 else 'odd'}"
+                    lab = f"{name}, {ax[mir]}-{'even' if mu > 0 else 'odd'}"
                 targets.append((dict(gen=g, lam=lam, mir=mir, mu=mu), lab, None))
         else:
             if n == 2 and not spin:
-                name = f"yz-{'even' if lam.real > 0 else 'odd'}"
+                name = f"{ax['My']}{ax['Mz']}-{'even' if lam.real > 0 else 'odd'}"
             targets.append((dict(gen=g, lam=lam), name, None))
     return ValleySymmetry(ops=sorted(acts), blocks=[_build(acts, t, lab, part, D, memo) for t, lab, part in targets])
 

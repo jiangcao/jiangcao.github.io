@@ -10,6 +10,8 @@ control-volume finite-element discretisation the solver uses (unknowns on the me
 inside the quantum region, `nb` bands per vertex, vertex-major: row = vertex * nb + band).
 S is the (diagonal, lumped) overlap matrix: the control area of each vertex in nm^2. Energies
 in eV on the vacuum-level scale with the Fermi level at 0, k_x in 1/nm, lengths in nm.
+For the longitudinal cut (plane 'xz', source to drain) the vertices are (x, z) and the free
+direction is y: k_x above then stands for k_y (and (y, z) below for (x, z)).
 
 Each sparse matrix M is stored in CSR form as four arrays  <prefix>.M.data / .indices /
 .indptr / .shape  (scipy.sparse.csr_matrix((data, indices, indptr), shape=shape)).
@@ -31,7 +33,7 @@ Keys (one block per carrier c in {electron, hole} and valley v = 0, 1, ...):
   c.v.vertex     mesh vertex of each unknown vertex;  c.v.coords  its (y, z) in nm
   c.v.bands      band labels;  c.v.nb  bands per vertex;  c.v.degeneracy  spin x valley copies
   c.v.name       valley / model name
-  mesh.pts (y, z per vertex), mesh.tris (vertex indices), x0 (cut position), gate_voltage
+  mesh.pts (y, z per vertex), mesh.tris (vertex indices), x0 (cut position), plane, gate_voltage
 
 Load in Python:
   import numpy as np, scipy.sparse as sp
@@ -51,7 +53,7 @@ def snapshot(dev, potentials, voltages):
             dict(D=v["D"], name=v["name"], g=float(v["g"]), bands=[str(b) for b in v["table"].bands])
             for v in getattr(reg, "export_valleys", reg.valleys)])
     M = dev.mesh
-    return dict(regions=regions, pts=M.pts.copy(), tris=M.tris.copy(), x0=float(M.x0),
+    return dict(regions=regions, pts=M.pts.copy(), tris=M.tris.copy(), x0=float(M.x0), plane=getattr(M, "plane", "yz"),
                 potentials=[np.asarray(p, float).copy() for p in potentials], voltages=[float(v) for v in voltages])
 
 
@@ -75,7 +77,8 @@ def _put(out, key, M):
 def arrays(snap, point):
     """The npz contents for bias point `point` (index into the sweep)."""
     phi = snap["potentials"][point]
-    out = {"README": np.array(README), "x0": np.array(snap["x0"]), "gate_voltage": np.array(snap["voltages"][point]),
+    out = {"README": np.array(README), "x0": np.array(snap["x0"]), "plane": np.array(snap.get("plane", "yz")),
+           "gate_voltage": np.array(snap["voltages"][point]),
            "mesh.pts": snap["pts"], "mesh.tris": snap["tris"].astype(np.int32)}
     for c, r in snap["regions"].items():
         V = -phi[r["nodes"]]

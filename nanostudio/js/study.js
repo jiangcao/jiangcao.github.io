@@ -13,7 +13,8 @@ export const ORIENTATIONS = [
 ];
 
 export const STUDY_DEFAULTS = {
-  cut: 'auto',          // 'auto' (through the channel) or a number: x position of the cross-section
+  plane: 'yz',          // 'yz': cross-section x = const; 'xz': longitudinal cut y = const, source to drain
+  cut: 'auto',          // 'auto' (through the channel) or a number: position of the plane along its normal
   vg: 0.5,              // gate voltage
   sweep: false,         // solve a gate-voltage sweep from vgStart to vg
   vgStart: 0,
@@ -36,6 +37,7 @@ export function normalizeStudy(s) {
   s = s && typeof s === 'object' ? s : {};
   const pick = (v, list, def) => (list.some(([k]) => k === v) ? v : def);
   return {
+    plane: s.plane === 'xz' ? 'xz' : 'yz',
     cut: s.cut === 'auto' || s.cut == null ? 'auto' : num(s.cut, 'auto'),
     vg: num(s.vg, d.vg, -10, 10),
     sweep: !!s.sweep,
@@ -57,6 +59,13 @@ export function sweepVoltages(s) {
   if (!s.sweep) return null;
   const n = s.vgSteps;
   return Array.from({ length: n }, (_, i) => +(s.vgStart + ((s.vg - s.vgStart) * i) / (n - 1)).toFixed(6));
+}
+
+/** Names of a cut plane: its normal, its two axes and the free direction's wave number. */
+export function planeNames(plane) {
+  return plane === 'xz'
+    ? { normal: 'y', axes: ['x', 'z'], k: 'k_y', title: 'source-to-drain cut', per: 'per nm of width' }
+    : { normal: 'x', axes: ['y', 'z'], k: 'kₓ', title: 'cross-section', per: 'per nm' };
 }
 
 /** Largest element in the semiconductors (nm): k.p models need fewer, larger elements. */
@@ -111,6 +120,7 @@ export function solveRequest(model, physics, mesh) {
     model,
     materials,
     settings: {
+      plane: s.plane,
       x: s.cut === 'auto' ? null : s.cut,
       gate_voltage: s.vg,
       sweep: sweepVoltages(s),
@@ -125,7 +135,7 @@ export function solveRequest(model, physics, mesh) {
       ...(Object.keys(kp).length ? { kp_tables: kp } : {}),
     },
     mesh: mesh ? {
-      x0: mesh.x0, pts: mesh.pts, tris: mesh.tris, part: mesh.part, parts: mesh.parts,
+      x0: mesh.x0, plane: mesh.plane || 'yz', pts: mesh.pts, tris: mesh.tris, part: mesh.part, parts: mesh.parts,
       qmin: mesh.qmin, h: mesh.h, hq: mesh.hq,
     } : undefined,
   };

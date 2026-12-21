@@ -35,7 +35,7 @@ _SHIFT_GAP = 0.1     # eV: shift-invert shift outside the nearest wanted state (
 _REUSE_DV = 0.03      # eV: largest potential change for which earlier eigen-solutions are reused
 _COVER_KT = 8.0       # computed subbands reach at least this many kT beyond the Fermi level:
                       # each neglected subband then holds < e^-8 = 3e-4 of an occupied one
-_MAX_STATES = 128
+_MAX_STATES = 400     # per valley or block (a longitudinal cut through doped source and drain needs hundreds)
 
 
 def _fermi(x):
@@ -66,7 +66,8 @@ def _more_states(nv, E, mu, kT, side):
 class QuantumRegion:
     """Discretised k.p model of one carrier type over the quantum part of the cross-section."""
 
-    def __init__(self, carrier, valley_tables, tri_table, mesh, sigma_side, symmetry=None, split=True):
+    def __init__(self, carrier, valley_tables, tri_table, mesh, sigma_side, symmetry=None, split=True,
+                 axes=("y", "z", "x"), open_tris=None):
         """valley_tables: list over valleys of lists over materials (absolute-energy KPTables);
         tri_table: per triangle, index into those lists (-1 outside the quantum region);
         symmetry: {op: node permutation} of the mesh (nanosolve.symmetry.node_maps), or None.
@@ -75,12 +76,22 @@ class QuantumRegion:
         each block is solved as an independent, smaller problem; densities are always computed
         on the full set of nodes, so everything downstream is unchanged. The operations must
         keep the potential: Device first narrows them with invariant_ops (over all regions),
-        then calls split (split=False: not yet); given here, they are used as they are."""
+        then calls split (split=False: not yet); given here, they are used as they are.
+        axes: the device axes of the mesh's two coordinates and of the free direction (how the
+        band basis, in device axes, turns under the cut's mirrors and rotations).
+        open_tris: triangles of ohmic contacts: where the semiconductor meets them the
+        wavefunctions have zero slope (a reservoir) instead of a hard wall, so no depleted
+        layer forms at the contact."""
+        self.axes = tuple(axes)
         self.carrier = carrier            # 'electron' or 'hole'
         self.side = sigma_side            # +1: states above the edge (electrons), -1: below (holes)
         self.export_valleys = []           # the full (unreduced) valleys, for the .npz export
+        active = None
+        if open_tris is not None and np.any(open_tris):
+            ok = np.asarray(tri_table) >= 0
+            active = mesh.only(ok | open_tris) & mesh.touches(ok) & ~mesh.on_boundary
         for tables in valley_tables:
-            D = discretise(tables, tri_table, mesh)
+            D = discretise(tables, tri_table, mesh, active)
             t0 = tables[0]
             self.export_valleys.append(dict(D=D, table=t0, g=t0.degeneracy, name=t0.name))
         D0 = self.export_valleys[0]["D"]
@@ -116,7 +127,7 @@ class QuantumRegion:
             if op not in act:
                 continue
             for name, k in rotation_subgroups(op):
-                if valley_set_keeps(Ds, gs, bands, name, power(act[op], k)):
+                if valley_set_keeps(Ds, gs, bands, name, power(act[op], k), self.axes):
                     out[name] = power(perm, k)
                     break
         return out
@@ -130,7 +141,7 @@ class QuantumRegion:
         cache = {}
         for vi, ev in enumerate(self.export_valleys):
             D, t0 = ev["D"], ev["table"]
-            vs = valley_blocks(D, active_perm, t0.bands, cache) if active_perm else None
+            vs = valley_blocks(D, active_perm, t0.bands, cache, self.axes) if active_perm else None
             parabolic = D.nb == 1 and D.H1.nnz == 0
             if vs is None or len(vs.blocks) == 0:
                 if order is None:

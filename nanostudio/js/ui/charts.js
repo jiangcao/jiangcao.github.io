@@ -69,7 +69,9 @@ function setupCanvas(canvas) {
 /**
  * Draw a field on the cross-section mesh. o: { pts (y, z flat), tris, triMat, triPart,
  * matColors, field (vertex values) | null, scale: 'seq'|'div'|'log'|'mat', range, unit,
- * mask(v), edges (draw every mesh edge), view: [y0, y1, z0, z1], cache (object kept per mesh) }.
+ * mask(v), edges (draw every mesh edge), view: [y0, y1, z0, z1], cache (object kept per mesh),
+ * labels: names of the two axes (default ['y', 'z']; the longitudinal cut: ['x', 'z']),
+ * stretch: largest vertical exaggeration (default 1: true aspect; the axis label shows it) }.
  * Returns a hit test (clientX, clientY) -> { y, z, value, mat, px, py } | null.
  */
 export function drawMesh(canvas, o) {
@@ -81,11 +83,13 @@ export function drawMesh(canvas, o) {
   const Ly = vy1 - vy0, Lz = vz1 - vz0;
   const pad = { l: 46, r: o.scale === 'mat' ? 12 : 78, t: 10, b: 34 };
   const sc = Math.min((w - pad.l - pad.r) / Ly, (H - pad.t - pad.b) / Lz);
-  const pw = Ly * sc, ph = Lz * sc;
+  // o.stretch: largest vertical exaggeration, for long thin cuts (source to drain)
+  const scz = Math.min(sc * Math.max(1, o.stretch || 1), (H - pad.t - pad.b) / Lz);
+  const pw = Ly * sc, ph = Lz * scz;
   const x0 = pad.l + (w - pad.l - pad.r - pw) / 2;
   const y0 = pad.t + (H - pad.t - pad.b - ph) / 2;
   const X = (yy) => x0 + (yy - vy0) * sc;
-  const Y = (zz) => y0 + ph - (zz - vz0) * sc;
+  const Y = (zz) => y0 + ph - (zz - vz0) * scz;
 
   // software rasteriser: materials (flat) and the field (linear in each triangle)
   const iw = Math.max(1, Math.round(pw)), ih = Math.max(1, Math.round(ph));
@@ -98,7 +102,7 @@ export function drawMesh(canvas, o) {
     : (v) => (v - lo) / (hi - lo);
   const F = o.field && o.scale !== 'mat' ? o.field : null;
   const matRGB = o.matColors.map((c) => hex(c || '#cccccc'));
-  const toPx = (yy, zz) => [(yy - vy0) * sc, ph - (zz - vz0) * sc];
+  const toPx = (yy, zz) => [(yy - vy0) * sc, ph - (zz - vz0) * scz];
   for (let t = 0; t < nt; t++) {
     const a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
     const [ax, ay] = toPx(P[2 * a], P[2 * a + 1]);
@@ -195,7 +199,8 @@ export function drawMesh(canvas, o) {
     ctx.beginPath(); ctx.moveTo(X(t), y0 + ph); ctx.lineTo(X(t), y0 + ph + 4); ctx.stroke();
     ctx.fillText(fmtTick(t), X(t), y0 + ph + 6);
   }
-  ctx.fillText('y (nm)', x0 + pw / 2, y0 + ph + 20);
+  const [la, lb] = o.labels || ['y', 'z'];
+  ctx.fillText(`${la} (nm)`, x0 + pw / 2, y0 + ph + 20);
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
   for (const t of niceTicks(vz0, vz1, Math.max(2, Math.floor(ph / 50)))) {
@@ -206,7 +211,7 @@ export function drawMesh(canvas, o) {
   ctx.translate(12, y0 + ph / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.textAlign = 'center';
-  ctx.fillText('z (nm)', 0, 0);
+  ctx.fillText(scz > sc * 1.05 ? `${lb} (nm, ×${(scz / sc).toFixed(1)})` : `${lb} (nm)`, 0, 0);
   ctx.restore();
   ctx.strokeRect(x0 + 0.5, y0 + 0.5, pw - 1, ph - 1);
 
@@ -239,7 +244,7 @@ export function drawMesh(canvas, o) {
     const r = canvas.getBoundingClientRect();
     const px = cxl - r.left, py = cyl - r.top;
     const yy = vy0 + (px - x0) / sc;
-    const zz = vz0 + (y0 + ph - py) / sc;
+    const zz = vz0 + (y0 + ph - py) / scz;
     if (yy < vy0 || yy > vy1 || zz < vz0 || zz > vz1) return null;
     for (let t = 0; t < nt; t++) {
       const a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];

@@ -17,7 +17,7 @@ import { Tree } from './ui/tree.js';
 import { Settings } from './ui/settings.js';
 import { Overlays } from './ui/overlays.js';
 import { showMenu, closeMenu } from './ui/menu.js';
-import { SolverClient, solveRequest, semiconductorSize } from './study.js';
+import { SolverClient, solveRequest, semiconductorSize, planeNames } from './study.js';
 import { PHYSICS_TYPES } from './physics.js';
 import { defaultCut } from './cutmesh.js';
 import { ResultsPanel } from './ui/resultsPanel.js';
@@ -88,25 +88,27 @@ function activePhysics(quiet = false) {
 async function cutMesh(model, ph) {
   const st = ph.settings;
   const s = meshSettings(store.model);
-  const x0 = st.cut === 'auto' ? defaultCut(model.parts) : st.cut;
+  const plane = st.plane || 'yz';
+  const pn = planeNames(plane);
+  const x0 = st.cut === 'auto' ? defaultCut(model.parts, plane) : st.cut;
   const cat = (p) => MATERIAL_MAP[p.material]?.category;
   const semiParts = model.parts.filter((p) => cat(p) === 'semiconductor').map((p) => p.id);
   const condParts = model.parts.filter((p) => cat(p) === 'conductor').map((p) => p.id);
   // isotropic bands in the cut (electrons, effective mass, one Γ valley): a round cut may then
   // be meshed as thin radial wedges, one angular momentum per block
-  const radial = st.carriers === 'electron' && st.electronModel === 'effective_mass'
+  const radial = plane === 'yz' && st.carriers === 'electron' && st.electronModel === 'effective_mass'
     && model.parts.filter((p) => cat(p) === 'semiconductor').every((p) => GAMMA_VALLEY.has(p.material));
   const opts = { h: s.h, cf: s.cf, growth: s.growth, relax: s.relax, hq: semiconductorSize(st), semiParts, condParts,
-    symmetry: st.symmetry, radial };
+    symmetry: st.symmetry, radial, plane };
   const key = JSON.stringify([model.parts, x0, opts]);
   if (store.cutMesh && key === cutKey) return store.cutMesh;
-  store.log(`Meshing the cross-section at x = ${round(x0, 3)} nm (Mesh 1 settings, ${opts.hq} nm in the semiconductors)…`, 'info', 'cutmesh');
+  store.log(`Meshing the ${pn.title} at ${pn.normal} = ${round(x0, 3)} nm (Mesh 1 settings, ${opts.hq} nm in the semiconductors)…`, 'info', 'cutmesh');
   const t0 = performance.now();
   const mesh = await meshClient.cut(model, x0, opts);
   cutKey = key;
   store.setCutMesh(mesh);
-  store.log(`Cross-section mesh: ${fmtInt(mesh.nv)} vertices, ${fmtInt(mesh.nt)} triangles, worst quality ${mesh.qmin.toFixed(2)}`
-    + `${meshSymmetryNote(mesh.symmetry)} (${((performance.now() - t0) / 1000).toFixed(1)} s).`, 'ok', 'cutmesh');
+  store.log(`${plane === 'xz' ? 'Source-to-drain' : 'Cross-section'} mesh: ${fmtInt(mesh.nv)} vertices, ${fmtInt(mesh.nt)} triangles, worst quality ${mesh.qmin.toFixed(2)}`
+    + `${meshSymmetryNote(mesh.symmetry, pn.axes)} (${((performance.now() - t0) / 1000).toFixed(1)} s).`, 'ok', 'cutmesh');
   return mesh;
 }
 
@@ -152,7 +154,7 @@ async function compute() {
       resultsPanel?.setBusy(false);
       store.setResults({ result: e.result, model, job: e.id, base: e.base, physicsId: ph.id, name: ph.name });
       const last = e.result.points[e.result.points.length - 1];
-      const sym = symmetrySummary(e.result.device.symmetry);
+      const sym = symmetrySummary(e.result.device.symmetry, e.result.device.axes);
       if (sym) store.log(sym, 'info');
       store.log(`${ph.name} finished in ${e.seconds.toFixed(1)} s`
         + (last.converged ? '.' : ' but did NOT converge; see Messages.'), last.converged ? 'ok' : 'warn');
@@ -179,7 +181,7 @@ async function compute() {
 const GAMMA_VALLEY = new Set(['GaAs', 'InGaAs', 'InAs', 'InP']);
 
 /** What the mesher did to make the cut mesh smaller (screening, mirrors, rotation). */
-function meshSymmetryNote(sy) {
+function meshSymmetryNote(sy, axes = ['y', 'z']) {
   if (!sy) return '';
   const out = [];
   if (sy.screened?.length) out.push(`${sy.screened.join(', ')} left out (shut off by the gate metal)`);
@@ -188,19 +190,20 @@ function meshSymmetryNote(sy) {
       ? `round: meshed as ${sy.rot} sectors from one wedge of ${(180 / sy.rot).toFixed(sy.rot > 36 ? 1 : 0)}°, reflected and turned`
       : `symmetric under ${sy.rot}-fold rotation and mirrors: one wedge of ${(180 / sy.rot).toFixed(0)}° was meshed, reflected and turned`);
   } else if (sy.y || sy.z) {
-    const mirrors = [sy.y && 'y', sy.z && 'z'].filter(Boolean);
+    const mirrors = [sy.y && axes[0], sy.z && axes[1]].filter(Boolean);
     out.push(`mirror symmetric in ${mirrors.join(' and ')}, so ${sy.factor === 4 ? 'a quarter' : 'half'} was meshed and reflected`);
   }
   return out.length ? `; ${out.join('; ')}` : '';
 }
 
-const opName = (o) => ({ My: 'mirror y', Mz: 'mirror z', C2: 'rotation by 180°' }[o] || (/^C\d+$/.test(o) ? `${o.slice(1)}-fold rotation` : o));
+const opName = (o, axes = ['y', 'z']) => ({ My: `mirror ${axes[0]}${axes[0] === 'x' ? ' (source ↔ drain)' : ''}`, Mz: `mirror ${axes[1]}`, C2: 'rotation by 180°' }[o]
+  || (/^C\d+$/.test(o) ? `${o.slice(1)}-fold rotation` : o));
 
 /** One line on the symmetry the solver used: operations, and how much smaller the equations got. */
-function symmetrySummary(sym) {
+function symmetrySummary(sym, axes) {
   if (!sym || !sym.ops?.length) return '';
   const [n, nr] = sym.poisson;
-  const parts = [`Symmetry used: ${sym.ops.map(opName).join(', ')}. Poisson ${fmtInt(n)} → ${fmtInt(nr)} unknowns`];
+  const parts = [`Symmetry used: ${sym.ops.map((o) => opName(o, axes)).join(', ')}. Poisson ${fmtInt(n)} → ${fmtInt(nr)} unknowns`];
   for (const [c, list] of Object.entries(sym.blocks || {})) {
     const vs = (list || []).filter(Boolean);
     if (!vs.length) continue;

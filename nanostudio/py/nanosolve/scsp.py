@@ -45,7 +45,10 @@ BUILTIN = {  # category and props of the app's built-in materials (web/js/materi
 }
 
 DEFAULTS = dict(
-    x=None,                    # cut position along the wire (nm); None: through the channel
+    plane="yz",                # 'yz': cross-section x = const (carriers free along x);
+                               # 'xz': longitudinal cut y = const from source to drain (free along y)
+    x=None,                    # position of the plane along its normal (x, or y for 'xz', nm);
+                               #   None: through the channel
     h=None,                    # grid spacing (nm); None: chosen from the model and band models
     temperature=300.0,
     gate_voltage=0.0,
@@ -88,6 +91,7 @@ def _opt(v, fn):
 
 _SETTINGS = {
     "x": lambda v: _opt(v, lambda u: _finite(u, -1e4, 1e4, "x")),
+    "plane": lambda v: _enum(v, ("yz", "xz"), "plane"),
     "h": lambda v: _opt(v, lambda u: _finite(u, 0.05, 2.0, "grid spacing h")),
     "temperature": lambda v: _finite(v, 1.0, 1000.0, "temperature"),
     "gate_voltage": lambda v: _finite(v, -20.0, 20.0, "gate voltage"),
@@ -352,7 +356,8 @@ def _mesh(m, nparts):
     if not isinstance(parts, list) or len(parts) > nparts or part.max() >= len(parts):
         raise RequestError("mesh parts must list the ids of the parts it labels")
     clean = {"x0": _finite(m.get("x0"), -1e5, 1e5, "mesh x0"), "pts": pts, "tris": tris.astype(np.int64),
-             "part": part.astype(np.int64), "parts": [str(i)[:40] for i in parts]}
+             "part": part.astype(np.int64), "parts": [str(i)[:40] for i in parts],
+             "plane": _enum(m.get("plane", "yz"), ("yz", "xz"), "mesh plane")}
     for k in ("qmin", "h", "hq"):
         if isinstance(m.get(k), (int, float)) and not isinstance(m.get(k), bool) and math.isfinite(m[k]):
             clean[k] = float(m[k])
@@ -405,8 +410,12 @@ class Device:
         else:
             kp = (s["carriers"] in ("electron", "both") and s["electron_model"] != "effective_mass") or \
                  (s["carriers"] in ("hole", "both") and s["hole_model"] != "effective_mass")
-            M = grid_mesh(rasterise(model, s["x"], s["h"] or (0.3 if kp else 0.2)))   # plain Python use
+            M = grid_mesh(rasterise(model, s["x"], s["h"] or (0.3 if kp else 0.2), plane=s["plane"]))  # plain Python
         self.mesh = M
+        s["plane"] = M.plane
+        # the cut's axes (u, v) and the free direction carriers move along: k_x for the
+        # cross-section, k_y for the longitudinal cut (the solver always calls it k_x)
+        self.axes = ("y", "z", "x") if M.plane == "yz" else ("x", "z", "y")
         self.kT = KB * s["temperature"]
         mats = M.materials
         missing = [m for m in mats if m not in recs]
@@ -417,7 +426,7 @@ class Device:
         tri_cat = cat[tm]
         semi = tri_cat == "semiconductor"
         if not semi.any():
-            raise ModelError(f"no semiconductor in the cross-section at x = {M.x0:g} nm")
+            raise ModelError(f"no semiconductor in the cut at {self.axes[2]} = {M.x0:g} nm")
 
         # ---------------- electrostatics: P1 / control-volume Poisson on the mesh
         eps = np.array([float((recs[m].get("props") or {}).get("epsr") or (1.0 if cat[i] == "gas" else 10.0))
@@ -425,6 +434,7 @@ class Device:
         fixed = np.zeros(M.n, bool)
         self.electrodes = []
         volts = s["voltages"] or {}
+        semi_nodes = M.touches(semi)
         for k, part in enumerate(M.parts):
             if recs[part["material"]].get("category") != "conductor":
                 continue
@@ -435,19 +445,15 @@ class Device:
             wf = (recs[part["material"]].get("props") or {}).get("wf")
             if wf is None:
                 raise ModelError(f"metal {part['material']!r} has no work function")
-            self.electrodes.append(dict(name=part["name"], nodes=nodes, wf=float(wf),
-                                        gate=part["name"] not in volts, fixed_v=volts.get(part["name"])))
+            # a metal on a semiconductor is an ohmic contact (source, drain): in equilibrium it
+            # holds the potential at which that semiconductor is neutral, set further down
+            ohmic = part["name"] not in volts and bool(np.any(nodes & semi_nodes))
+            self.electrodes.append(dict(name=part["name"], nodes=nodes, wf=float(wf), ohmic=ohmic,
+                                        on_semi=nodes & semi_nodes, phi=None,
+                                        gate=not ohmic and part["name"] not in volts, fixed_v=volts.get(part["name"])))
             fixed |= nodes
         self.fixed = fixed
 
-        # ---------------- symmetry: mirror / rotation images of every node, if the cut has them
-        self.sym_ops = {}
-        if s["symmetry"]:
-            maps = node_maps(M, (M.tri_mat, M.tri_doping))
-            # electrodes must map onto electrodes at the same voltage
-            probe = [self._fixed_full(Vg) for Vg in (0.0, 1.0)]
-            self.sym_ops = {op: perm for op, perm in maps.items()
-                            if all(np.array_equal(fixed[perm], fixed) and np.allclose(v[perm], v) for v in probe)}
         # vertex properties of the semiconductor (control-area averages over semiconductor triangles)
         vs = M.node_sum(semi.astype(float))                 # semiconductor area per vertex (nm^2)
         self.vsemi = vs
@@ -470,9 +476,26 @@ class Device:
         self.Nc = semi_avg(None, Nc)
         self.Nv = semi_avg(None, Nv)
         self.dop = M.node_sum(np.where(semi, M.tri_doping, 0.0) * CM3)     # net donors per vertex (1/nm)
+        for e in self.electrodes:
+            if e["ohmic"]:
+                e["phi"] = self._neutral_potential(e["on_semi"])
+        ohmic_names = {e["name"] for e in self.electrodes if e["ohmic"]}
+        self.ohmic_tris = np.isin(M.tri_part, [k for k, part in enumerate(M.parts) if part["name"] in ohmic_names])
+
+        # ---------------- symmetry: mirror / rotation images of every node, if the cut has them
+        self.sym_ops = {}
+        if s["symmetry"]:
+            maps = node_maps(M, (M.tri_mat, M.tri_doping))
+            # electrodes must map onto electrodes at the same voltage
+            probe = [self._fixed_full(Vg) for Vg in (0.0, 1.0)]
+            self.sym_ops = {op: perm for op, perm in maps.items()
+                            if all(np.array_equal(fixed[perm], fixed) and np.allclose(v[perm], v) for v in probe)}
 
         # ---------------- quantum regions
         R = _rotation(s["orientation"])
+        # the solver's frame: k_x along the free direction, (k_y, k_z) in the plane of the cut.
+        # For the longitudinal cut that is a turn by 90 degrees about z: (-y, x, z) of the device
+        Rp = None if M.plane == "yz" else np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
         qtri = semi.copy()
         pen = float(s["penetration"] or 0)
         if pen > 0:
@@ -502,6 +525,8 @@ class Device:
                     tabs = tables_for(m, carrier, model_name)
                     if R is not None:
                         tabs = [t.rotate_k(R) for t in tabs]
+                    if Rp is not None:
+                        tabs = [t.rotate_k(Rp) for t in tabs]
                     Ev = -params[m]["chi"] - params[m]["Eg"]
                     per_mat[i] = [t.shifted(Ev) for t in tabs]
             first = next(iter(per_mat.values()))
@@ -520,6 +545,8 @@ class Device:
                     base = tables_for(host_m, carrier, model_name)
                     if R is not None:
                         base = [t.rotate_k(R) for t in base]
+                    if Rp is not None:
+                        base = [t.rotate_k(Rp) for t in base]
                     per_mat[i] = [barrier_table(t, params[host_m]["Eg"], pr["Eg"], Ev_b - Ev_h,
                                                 s["barrier_mass"]).shifted(Ev_h) for t in base]
             tri_table = np.full(M.m, -1)
@@ -529,7 +556,8 @@ class Device:
             nval = len(first)
             valley_tables = [[per_mat[i][v] for i in order] for v in range(nval)]
             side = 1 if carrier == "electron" else -1
-            reg = QuantumRegion(carrier, valley_tables, tri_table, M, side, split=False)
+            reg = QuantumRegion(carrier, valley_tables, tri_table, M, side, split=False, axes=self.axes,
+                                open_tris=self.ohmic_tris)
             # band edge of each valley (absolute, flat band): min conduction / max valence diagonal
             edges = []
             for v in range(nval):
@@ -573,9 +601,32 @@ class Device:
     def _fixed_full(self, Vg):
         vals = np.zeros(self.mesh.n)
         for e in self.electrodes:
+            if e["ohmic"]:
+                vals[e["nodes"]] = e["phi"]
+                continue
             V = Vg if e["gate"] else float(e["fixed_v"])
             vals[e["nodes"]] = V - e["wf"]
         return vals
+
+    def _neutral_potential(self, nodes):
+        """Potential at which the semiconductor at these nodes is neutral with E_F = 0 (an ohmic
+        contact in equilibrium): Nc F1/2((phi + chi)/kT) - Nv F1/2((-phi - chi - Eg)/kT) = N_D - N_A,
+        solved by bisection and averaged over the nodes."""
+        idx = np.flatnonzero(nodes & (self.vsemi > 0))
+        if idx.size == 0:
+            return 0.0
+        chi, Eg, Nc, Nv = self.chi[idx], self.Eg[idx], self.Nc[idx], self.Nv[idx]
+        N = self.dop[idx] / self.vsemi[idx]
+        kT = self.kT
+        lo, hi = -chi - Eg - 2.0, -chi + 2.0
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            n = Nc * fd_half_and_derivative((mid + chi) / kT)[0]
+            p = Nv * fd_half_and_derivative((-mid - chi - Eg) / kT)[0]
+            pos = n - p > N                      # too many electrons: lower phi
+            hi = np.where(pos, mid, hi)
+            lo = np.where(pos, lo, mid)
+        return float(np.mean(0.5 * (lo + hi)))
 
     def _fixed_values(self, Vg):
         return self._fixed_full(Vg)[self.reps][self.poisson.fix]
@@ -769,9 +820,11 @@ class Device:
     def describe(self):
         M = self.mesh
         return dict(
-            mesh=M.to_dict(), x=M.x0, materials=M.materials, parts=[p["name"] for p in M.parts],
+            mesh=M.to_dict(), x=M.x0, plane=M.plane, axes=list(self.axes),
+            materials=M.materials, parts=[p["name"] for p in M.parts],
             vertices=M.n, triangles=M.m,
             electrodes=[e["name"] for e in self.electrodes],
+            contacts={e["name"]: e["phi"] for e in self.electrodes if e["ohmic"]},
             unknowns={c: r.full_size for c, r in self.regions.items()},
             symmetry=dict(
                 ops=sorted(self.sym_ops),
@@ -798,7 +851,8 @@ def simulate(model, materials=None, progress=None, mesh=None, keep=None, **setti
     sweep = s["sweep"] if s["sweep"] else [s["gate_voltage"]]
     say = progress or (lambda msg, **kw: None)
     M = dev.mesh
-    say(f"{'mesh' if M.source == 'app' else 'grid'} of the cut at x = {M.x0:g} nm: {M.n:,} vertices, {M.m:,} triangles; "
+    say(f"{'mesh' if M.source == 'app' else 'grid'} of the cut at {dev.axes[2]} = {M.x0:g} nm"
+        + (" (source to drain)" if M.plane == "xz" else "") + f": {M.n:,} vertices, {M.m:,} triangles; "
         + ", ".join(f"{c}: {r.full_size:,} unknowns" + (f" in symmetry blocks of up to {r.size:,}" if r.size < r.full_size / len(r.export_valleys) else "")
                     for c, r in dev.regions.items()), stage="setup")
     points = []
