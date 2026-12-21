@@ -1,10 +1,15 @@
 // MaterialBuilder application: state, UI wiring, editing tools.
+import { LOCKED } from './auth.js'; // first: takes the access token out of the address
 import { Viewer } from './viewer.js';
 import { Structure, v, cellFromParams, cellParams, suggestPosition, saturateWithHydrogen, openValence, angle, dihedral } from './structure.js';
 import { element, ELEMENTS, normalizeSymbol } from './elements.js';
 import { parseStructureFile, toXYZ, toExtXYZ, toPOSCAR, toCIF } from './parsers.js';
 import { createPeriodicTable, elementCardHTML, legendHTML } from './periodic.js';
 import { MOLECULES, CRYSTALS } from './templates.js';
+import { initCalc } from './calc.js';
+import { initAnalyse } from './analyse.js';
+import { initWorkflow } from './workflow.js';
+import { structureToPlain, structureFromPlain } from './results.js';
 import { PROVIDERS, optimadeSearch, pubchemSearch, pubchemStructure, detectProxy, providerUsable } from './database.js';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -39,6 +44,8 @@ const state = {
   box: null,
   proposal: null,
   lastPick: { atom: -1, t: 0 },
+  appMode: 'build', // build | calc | analyse | workflow: only Build changes the structure
+  preview: null, // what Calcul/Analyse show in the viewer instead of the structure
 };
 const cur = () => state.frames[state.frame];
 
@@ -62,8 +69,16 @@ function restore(snap) {
   updateAll();
 }
 
+/** Every change of the structure goes through commit, loadFrames, undo or redo: outside Build they refuse. */
+function editable() {
+  if (state.appMode === 'build') return true;
+  toast(`The structure is read-only in ${{ calc: 'Calcul', analyse: 'Analyse', workflow: 'Workflow' }[state.appMode]}: switch back to Build to change it.`);
+  return false;
+}
+
 /** Replace the current structure with an edited copy (undoable). */
 function commit(structure, message) {
+  if (!editable()) return;
   state.undo.push(snapshot());
   if (state.undo.length > 200) state.undo.shift();
   state.redo = [];
@@ -81,6 +96,7 @@ function commit(structure, message) {
 }
 
 function loadFrames(frames, { name, message } = {}) {
+  if (!editable()) return;
   state.undo.push(snapshot());
   state.redo = [];
   stopPlayback();
@@ -98,7 +114,7 @@ function loadFrames(frames, { name, message } = {}) {
 }
 
 function undo() {
-  if (!state.undo.length) return;
+  if (!state.undo.length || !editable()) return;
   state.redo.push(snapshot());
   restore(state.undo.pop());
   setStatus('Undo');
@@ -106,7 +122,7 @@ function undo() {
 }
 
 function redo() {
-  if (!state.redo.length) return;
+  if (!state.redo.length || !editable()) return;
   state.undo.push(snapshot());
   restore(state.redo.pop());
   setStatus('Redo');
@@ -213,7 +229,7 @@ function updateAll() {
   const s = cur();
   $('#doc-name').textContent = s.name || 'Untitled';
   $('#doc-formula').textContent = s.n ? s.formula() : '';
-  $('#status-info').textContent = `${s.n} atoms${s.cell ? ' · periodic' : ''}`;
+  $('#status-info').textContent = `${s.n} atoms${s.cell ? ` · pbc ${s.pbc.map((p) => (p ? 'T' : 'F')).join('')}` : ''}`;
   ptable.setPresent(new Set(s.elements));
   $$('.view-buttons [data-cmd^="view-"]').forEach((b) => { if (/view-[abc]/.test(b.dataset.cmd)) b.disabled = !s.cell; });
   $$('[data-cmd="undo"]').forEach((b) => (b.disabled = !state.undo.length));
@@ -224,6 +240,7 @@ function updateAll() {
   renderSelectionCard();
   renderMeasureStatus();
   renderTrajectoryBar();
+  document.dispatchEvent(new Event('mb:structure'));
 }
 
 function renderSummary() {
@@ -653,7 +670,7 @@ viewer.addEventListener('hover', (e) => {
   const tip = $('#hover-tip');
   const ev = e.originalEvent;
   if (e.atom >= 0 && ev && !state.drag) {
-    const s = cur();
+    const s = state.appMode === 'build' ? cur() : viewer.structure;
     const d = viewer.display[e.displayIndex];
     if (!d) { tip.style.display = 'none'; return; }
     const el = element(s.elements[e.atom]);
@@ -669,6 +686,7 @@ viewer.addEventListener('pick', (e) => {
   const ev = e.originalEvent;
   const atom = e.atom;
   if (performance.now() < (state.swallowPickUntil || 0)) { state.swallowPickUntil = 0; return; }
+  if (state.appMode !== 'build') return; // the viewer shows a calculation or a result there
   if (state.mode === 'select') {
     const now = performance.now();
     if (atom >= 0 && state.lastPick.atom === atom && now - state.lastPick.t < 350) { selectFragment(atom); state.lastPick = { atom: -1, t: 0 }; return; }
@@ -688,7 +706,7 @@ viewer.addEventListener('pick', (e) => {
 
 viewer.addEventListener('atomdown', (e) => {
   const ev = e.originalEvent;
-  if (ev.button !== 0) return;
+  if (ev.button !== 0 || state.appMode !== 'build') return;
   if (state.mode === 'move' && e.atom >= 0) {
     const d = viewer.display[e.displayIndex];
     const atoms = state.selection.includes(e.atom) ? [...state.selection] : [e.atom];
@@ -746,6 +764,7 @@ viewer.addEventListener('dragend', () => {
 });
 
 viewer.addEventListener('context', (e) => {
+  if (state.appMode !== 'build') return;
   const ev = e.originalEvent;
   const s = cur();
   closePopups();
@@ -940,6 +959,11 @@ function crystalTab(body) {
     <div class="db-note" id="db-note" hidden></div>
     <div class="results" id="db-results"><div class="placeholder">Search open crystal-structure databases through the <b>OPTIMADE</b> API.<br>Try <b>SiO2</b>, <b>GaN</b>, <b>Li, Co, O</b> or <b>Fe</b>.</div></div>`;
   detectProxy().then((mode) => {
+    if (mode === 'locked') {
+      const note = $('#db-note');
+      if (note) { note.hidden = false; note.textContent = LOCKED; }
+      return;
+    }
     if (mode !== 'none') return;
     const sel = $('#db-prov');
     if (!sel) return;
@@ -1046,7 +1070,7 @@ function openText(name, text) {
 
 async function openFiles(files) {
   const list = [...files];
-  if (!list.length) return;
+  if (!list.length || !editable()) return;
   const f = list[0];
   openText(f.name, await f.text());
   if (list.length > 1) toast('Only the first file was opened');
@@ -1120,6 +1144,7 @@ function setFrame(i) {
   renderMeasureStatus();
   if (state.selection.length) renderSelectionCard();
   $('#doc-formula').textContent = cur().formula();
+  document.dispatchEvent(new Event('mb:structure'));
 }
 
 function play() {
@@ -1302,6 +1327,16 @@ document.addEventListener('keydown', (e) => {
   }
   const mod = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
+  if (state.appMode !== 'build') {
+    // Calcul and Analyse: only the view keys; editing, opening files and the model's trajectory belong to Build
+    if (mod || e.altKey) return;
+    if (state.appMode === 'workflow' && !$('#modal-root .backdrop') && workflowPanel.key(e)) return;
+    if (e.key === 'Escape') { if ($('#modal-root .backdrop')) return closeModal(); if ($('.popup')) return closePopups(); return setAppMode('build'); }
+    const view = { f: () => viewer.fit(), o: COMMANDS['toggle-projection'], p: COMMANDS.screenshot, x: COMMANDS['view-x'], y: COMMANDS['view-y'], z: COMMANDS['view-z'],
+      1: () => setStyle('ballstick'), 2: () => setStyle('spacefill'), 3: () => setStyle('sticks'), '?': helpDialog };
+    if (view[k]) { e.preventDefault(); view[k](); }
+    return;
+  }
   if (mod && k === 'z') { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
   if (mod && k === 'y') { e.preventDefault(); return redo(); }
   if (mod && k === 'a') { e.preventDefault(); return COMMANDS['select-all'](); }
@@ -1357,4 +1392,78 @@ setMode('select');
 })();
 
 // expose for debugging in the console
-window.mb = { state, viewer, cur, commit };
+// ======================================================================
+// Build / Calcul / Analyse
+// ======================================================================
+const MODE_TEXT = {
+  calc: '<b>Calcul</b> · showing the cell to be computed · structure read-only',
+  analyse: '<b>Analyse</b> · showing results · structure read-only',
+  workflow: '<b>Workflow</b> · showing a structure of the workflow · structure read-only',
+};
+
+/** Calcul and Analyse show their own structures in the viewer; null goes back to the structure itself. */
+function preview(s) {
+  state.preview = s;
+  if (state.appMode === 'build') return;
+  const show = s || cur();
+  viewer.setStructure(show, { fit: !state.previewFitted });
+  state.previewFitted = true;
+  viewer.setSelection([]);
+}
+
+function setAppMode(mode) {
+  if (mode === state.appMode) return;
+  const prev = state.appMode;
+  closePopups();
+  if (prev === 'analyse') analysePanel.leave();
+  if (prev === 'workflow') workflowPanel.leave();
+  state.appMode = mode;
+  document.body.dataset.appMode = mode;
+  $$('.mode-btn[data-app-mode]').forEach((b) => b.classList.toggle('active', b.dataset.appMode === mode));
+  const banner = $('#mode-banner');
+  banner.hidden = mode === 'build';
+  banner.innerHTML = MODE_TEXT[mode] ? `<svg class="lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>${MODE_TEXT[mode]}</span><button class="chip-btn" data-app-mode="build">Back to Build</button>` : '';
+  $('#hover-tip').style.display = 'none';
+  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  if (mode === 'build') {
+    state.preview = null;
+    state.previewFitted = false;
+    viewer.setStructure(cur());
+    viewer.setSelection(state.selection);
+    updateAll();
+    setStatus('Build: edit the structure');
+    return;
+  }
+  stopPlayback();
+  setMode('select');
+  setSelection([]);
+  if (mode === 'calc') { setStatus('Calcul: set up and run calculations — the structure is read-only'); calcPanel.enter(); }
+  if (mode === 'analyse') { setStatus('Analyse: plots, exports and movies — the structure is read-only'); analysePanel.enter(); }
+  if (mode === 'workflow') { setStatus('Workflow: drag from an output to an input to link nodes, double-click for a new node — the structure is read-only'); workflowPanel.enter(); }
+}
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-app-mode]'); // not body, which carries the current mode
+  if (!b) return;
+  $$('.menu.open').forEach((m) => m.classList.toggle('open', false));
+  const want = b.dataset.appMode;
+  setAppMode(want === state.appMode ? 'build' : want);
+});
+
+const calcPanel = initCalc($('#calc-panel'), {
+  cur, viewer, toast, setSelection, preview, mode: () => state.appMode,
+  openAnalyse: (id) => { setAppMode('analyse'); analysePanel.enter(id); },
+});
+const analysePanel = initAnalyse($('#analyse-panel'), {
+  viewer, toast, preview, mode: () => state.appMode, frames: () => state.frames,
+  applyStructure: (s) => { setAppMode('build'); commit(s, `Applied ${s.name || 'the result'} to the structure`); viewer.fit(); },
+});
+const workflowPanel = initWorkflow($('#workflow-panel'), $('#wf-editor'), {
+  cur, toast, preview, mode: () => state.appMode, calcSettings: () => calcPanel.settings(), structureToPlain, structureFromPlain,
+  openAnalyse: (id) => { setAppMode('analyse'); analysePanel.enter(id); },
+  applyStructure: (s) => { setAppMode('build'); commit(s, `Opened ${s.name || 'a structure of the workflow'} from the workflow`); viewer.fit(); },
+});
+document.body.dataset.appMode = 'build';
+
+// expose for debugging in the console
+window.mb = { state, viewer, cur, commit, calcPanel, analysePanel, workflowPanel, setAppMode };

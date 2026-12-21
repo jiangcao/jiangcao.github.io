@@ -11,8 +11,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+        "three": "./vendor/three/three.module.js",
+        "three/addons/": "./vendor/three/addons/"
       }
     }
   </script>
@@ -42,7 +42,7 @@
             <button data-cmd="screenshot"><span>Save image (PNG)</span><kbd>P</kbd></button>
           </div>
         </div>
-        <div class="menu">
+        <div class="menu edits">
           <button class="menu-btn">Edit</button>
           <div class="menu-pop">
             <button data-cmd="undo"><span>Undo</span><kbd>⌘Z</kbd></button>
@@ -61,7 +61,7 @@
             <button data-cmd="wrap"><span>Wrap atoms into cell</span></button>
           </div>
         </div>
-        <div class="menu">
+        <div class="menu edits">
           <button class="menu-btn">Build</button>
           <div class="menu-pop wide" id="build-menu"></div>
         </div>
@@ -81,6 +81,20 @@
             <button data-cmd="toggle-theme"><span>Toggle light / dark</span></button>
           </div>
         </div>
+        <span class="mode-sep"></span>
+        <button class="menu-btn mode-btn" data-app-mode="calc" title="Run calculations on the structure (the structure stays as it is)">
+          <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h2M12 11h2M16 11h0M8 15h2M12 15h2M8 18h2M12 18h2M16 15v3"/></svg>
+          Calcul
+        </button>
+        <button class="menu-btn mode-btn" data-app-mode="analyse" title="Results: plots, exports and movies">
+          <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg>
+          Analyse
+        </button>
+        <button class="menu-btn mode-btn" data-app-mode="workflow" title="Workflows: chain calculations and analyses as a graph, run and track them">
+          <svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="6" height="5" rx="1.2"/><rect x="15.5" y="3" width="6" height="5" rx="1.2"/><rect x="15.5" y="16" width="6" height="5" rx="1.2"/><path d="M8.5 6.5c4 0 3-1 7-1M8.5 6.5c4 0 3 12 7 12"/></svg>
+          Workflow
+        </button>
+        <span class="mode-sep"></span>
         <button class="menu-btn accent" data-cmd="database">
           <svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
           Databases
@@ -140,6 +154,8 @@
           <span class="vsep"></span>
           <button data-cmd="toggle-projection" id="proj-btn" title="Perspective / orthographic (O)">persp</button>
         </div>
+        <div class="mode-banner" id="mode-banner" hidden></div>
+        <div class="wf-editor viz-root" id="wf-editor"></div>
         <div class="hover-tip" id="hover-tip"></div>
         <div class="mode-hint" id="mode-hint"></div>
         <div class="drop-overlay" id="drop-overlay"><div>Drop structure files here<small>xyz · extxyz · POSCAR · CONTCAR · XDATCAR · cif · pdb · sdf/mol</small></div></div>
@@ -159,6 +175,10 @@
 
       <!-- ============ side panel ============ -->
       <aside class="sidepanel">
+        <div class="side-calc" id="calc-panel"></div>
+        <div class="side-analyse" id="analyse-panel"></div>
+        <div class="side-workflow viz-root" id="workflow-panel"></div>
+        <div class="side-build">
         <div class="tabs" id="tabs">
           <button class="tab active" data-tab="atom">Atoms</button>
           <button class="tab" data-tab="structure">Structure</button>
@@ -222,6 +242,7 @@
               <button data-theme="light">Light</button>
             </div>
           </section>
+        </div>
         </div>
       </aside>
     </main>

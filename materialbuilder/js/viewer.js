@@ -22,6 +22,8 @@ export class Viewer extends EventTarget {
       labels: 'none', // none | element | index
       repeat: [1, 1, 1],
       projection: 'perspective',
+      showForces: true,
+      forceScale: null, // Å per eV/Å; null: the largest force is drawn 1.6 Å long
     };
     this.structure = null;
     this.display = [];
@@ -306,6 +308,7 @@ export class Viewer extends EventTarget {
 
     this.buildBonds();
     this.buildCell();
+    this.buildForces();
     this.updateSelection();
     this.updateLabels();
     this.setHover(-1);
@@ -440,6 +443,48 @@ export class Viewer extends EventTarget {
     }
   }
 
+  /** Arrows for the forces attached to the structure (structure.forces, eV/Å), longest arrow ≈ 1.6 Å. */
+  buildForces() {
+    if (!this.forceGroup) {
+      this.forceGroup = new THREE.Group();
+      this.root.add(this.forceGroup);
+      const shaft = new THREE.CylinderGeometry(1, 1, 1, 12);
+      shaft.translate(0, 0.5, 0);
+      const head = new THREE.ConeGeometry(1, 1, 16);
+      head.translate(0, 0.5, 0);
+      this.forceGeo = { shaft, head };
+      this.forceMat = new THREE.MeshStandardMaterial({ color: 0x2ee6a6, roughness: 0.35, emissive: 0x0b5c43, emissiveIntensity: 0.4 });
+    }
+    for (const c of [...this.forceGroup.children]) { this.forceGroup.remove(c); c.dispose?.(); }
+    const s = this.structure;
+    const F = s?.forces;
+    if (!this.settings.showForces || !F || F.length !== s.n) return;
+    const mags = F.map((f) => Math.hypot(f[0], f[1], f[2]));
+    const fmax = Math.max(...mags, 1e-9);
+    // a trajectory keeps one scale (structure.forceScale) so that the arrows shrink as the forces do
+    const scale = s.forceScale ?? this.settings.forceScale ?? 1.6 / fmax;
+    const items = this.display.filter((d) => mags[d.atom] * scale > 0.05);
+    const shafts = new THREE.InstancedMesh(this.forceGeo.shaft, this.forceMat, Math.max(1, items.length));
+    const heads = new THREE.InstancedMesh(this.forceGeo.head, this.forceMat, Math.max(1, items.length));
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), dir = new THREE.Vector3(), sc = new THREE.Vector3();
+    items.forEach((d, k) => {
+      const f = F[d.atom];
+      dir.set(f[0], f[1], f[2]).normalize();
+      q.setFromUnitVectors(UP, dir);
+      const len = mags[d.atom] * scale;
+      const start = d.r * 0.85;
+      const headLen = Math.min(0.32, len * 0.45);
+      p.set(...d.pos).addScaledVector(dir, start);
+      m.compose(p, q, sc.set(0.05, Math.max(0.001, len - headLen), 0.05));
+      shafts.setMatrixAt(k, m);
+      p.set(...d.pos).addScaledVector(dir, start + len - headLen);
+      m.compose(p, q, sc.set(0.13, headLen, 0.13));
+      heads.setMatrixAt(k, m);
+    });
+    shafts.count = heads.count = items.length;
+    this.forceGroup.add(shafts, heads);
+  }
+
   // ---------------- selection, hover, labels ----------------
   setSelection(indices) {
     this.selection = [...indices];
@@ -524,6 +569,36 @@ export class Viewer extends EventTarget {
       o.center.set(0.5, 1.4);
       g.add(o);
     });
+  }
+
+  /**
+   * Isosurfaces drawn with the structure (orbitals): [{ positions, normals, index, color, opacity }], or null to remove them.
+   * They are not touched by setStructure, so a trajectory or another frame keeps them until they are replaced.
+   */
+  setSurfaces(list, offsets = null) {
+    if (!this.surfaceGroup) {
+      this.surfaceGroup = new THREE.Group();
+      this.root.add(this.surfaceGroup);
+    }
+    const g = this.surfaceGroup;
+    for (const c of [...g.children]) { g.remove(c); if (!c.userData.shared) { c.geometry?.dispose(); c.material?.dispose(); } }
+    for (const s of list || []) {
+      if (!s.index.length) continue;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(s.positions, 3));
+      geo.setAttribute('normal', new THREE.BufferAttribute(s.normals, 3));
+      geo.setIndex(new THREE.BufferAttribute(s.index, 1));
+      const clear = s.opacity < 0.999;
+      const mat = new THREE.MeshStandardMaterial({ color: s.color, roughness: 0.38, metalness: 0.0, transparent: clear, opacity: s.opacity,
+        side: THREE.DoubleSide, depthWrite: !clear, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+      for (const [k, off] of (offsets || [[0, 0, 0]]).entries()) {
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(...off);
+        mesh.renderOrder = clear ? 2 : 0;
+        if (k) mesh.userData.shared = true; // geometry and material belong to the first copy
+        g.add(mesh);
+      }
+    }
   }
 
   /** Ghost atom that shows where a new atom will go. */
@@ -652,6 +727,25 @@ export class Viewer extends EventTarget {
       ctx.fillText(a.n, x, y + 1);
     }
     ctx.globalAlpha = 1;
+  }
+
+  /** While a movie is recorded the canvas gets an opaque background (it is transparent over the page otherwise). */
+  /** Draw now, without waiting for the animation loop (movie frames; the loop does not run in a hidden tab). */
+  renderNow() {
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  setCaptureBackground(color) {
+    if (color) this.renderer.setClearColor(new THREE.Color(color), 1);
+    else this.renderer.setClearColor(0x000000, 0);
+  }
+
+  /** Turn the camera around the target about the screen's vertical axis (turntable movies). */
+  orbitBy(angle) {
+    const cam = this.camera, t = this.controls.target;
+    const off = cam.position.clone().sub(t).applyAxisAngle(cam.up.clone().normalize(), angle);
+    cam.position.copy(t).add(off);
+    cam.lookAt(t);
   }
 
   screenshot(background) {

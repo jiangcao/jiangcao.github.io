@@ -2,6 +2,7 @@
 import { Structure } from './structure.js';
 import { normalizeSymbol } from './elements.js';
 import { parseSDF } from './parsers.js';
+import { apiFetch, LOCKED } from './auth.js';
 
 export const PROVIDERS = [
   { id: 'mp', name: 'Materials Project', url: 'https://optimade.materialsproject.org/v1' },
@@ -17,30 +18,33 @@ export const PROVIDERS = [
 //  'local'    server.py is serving the app and relays requests (all databases work)
 //  'external' a CORS proxy URL is configured in <meta name="mb-proxy"> (e.g. the Cloudflare Worker in worker/)
 //  'none'     static hosting (GitHub Pages): only databases that allow browser access (CORS) work
+//  'locked'   server.py is there but the page has no access token
 const LOCAL_PROXY = new URL('api/fetch', document.baseURI).href;
 const EXTERNAL_PROXY = document.querySelector('meta[name="mb-proxy"]')?.content?.trim() || '';
 let proxyMode = null;
 
 export async function detectProxy() {
   if (proxyMode) return proxyMode;
-  const r = await fetch(`${LOCAL_PROXY}?url=`).catch(() => null);
-  if (r && r.headers.get('x-mb-proxy')) proxyMode = 'local';
+  const r = await apiFetch(new URL('api/ping', document.baseURI).href).catch(() => null);
+  if (r && r.headers.get('x-mb-proxy')) proxyMode = r.status === 401 ? 'locked' : 'local';
   else proxyMode = EXTERNAL_PROXY ? 'external' : 'none';
   return proxyMode;
 }
 
 /** Whether a provider can be queried in the current hosting mode. */
 export function providerUsable(provider, mode) {
-  return mode !== 'none' || !!provider.cors;
+  return mode === 'local' || mode === 'external' || (mode === 'none' && !!provider.cors);
 }
 
 async function fetchRemote(url, kind = 'json', { cors = false } = {}) {
   const mode = await detectProxy();
-  let target = url;
-  if (mode === 'local') target = `${LOCAL_PROXY}?url=${encodeURIComponent(url)}`;
-  else if (mode === 'external' && !cors) target = `${EXTERNAL_PROXY}?url=${encodeURIComponent(url)}`;
+  if (mode === 'locked') throw new Error(LOCKED);
   let r;
-  try { r = await fetch(target); }
+  try {
+    if (mode === 'local') r = await apiFetch(`${LOCAL_PROXY}?url=${encodeURIComponent(url)}`);
+    else if (mode === 'external' && !cors) r = await fetch(`${EXTERNAL_PROXY}?url=${encodeURIComponent(url)}`, { credentials: 'omit' });
+    else r = await fetch(url, { credentials: 'omit' });
+  }
   catch {
     throw new Error(mode === 'none'
       ? 'This database does not allow direct browser access. Run MaterialBuilder locally (python3 server.py) or configure a proxy.'
