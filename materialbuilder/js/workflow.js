@@ -3,7 +3,7 @@
 // (checkpoints), and resumes them after a restart; this page edits the graph and shows what the engine reports.
 import { apiFetch, hasToken, LOCKED } from './auth.js';
 import { chart, download } from './plot.js';
-import { CODE_FIELDS } from './calc.js';
+import { CODE_FIELDS, FORCE_FIELDS, ENSEMBLES } from './calc.js';
 import * as store from './results.js';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -209,9 +209,23 @@ export function initWorkflow(panel, editor, app) {
       if (kind === 'relax') Object.assign(c, { fmax: 0.05, steps: 30 });
       if (kind === 'bands') Object.assign(c, { path_density: 20 });
       if (kind === 'nscf') Object.assign(c, { nscf_factor: 2 });
+      if (kind === 'md') c.md = mdDefaults(c, true);
+      else delete c.md;
       return { calc: c };
     }
     return {};
+  }
+
+  /** MD settings for a node: Calcul's, fitted to the code (no Nosé–Hoover or NPT where the code has none; fresh: short DFT runs). */
+  function mdDefaults(c, fresh = false) {
+    const m = { ensemble: 'nvt-langevin', temperature: 300, timestep: 1, steps: 1000, interval: 10, tau_t: 100, pressure: 0, tau_p: 1000, ...(c.md || {}) };
+    const ff = FORCE_FIELDS.has(c.backend);
+    if ((m.ensemble === 'nvt-nh' && c.backend !== 'lammps') || (m.ensemble === 'npt' && !ff)) m.ensemble = 'nvt-langevin';
+    if (fresh) {
+      if (!ff) m.steps = Math.min(m.steps, 200);
+      m.interval = Math.max(m.interval, Math.ceil(m.steps / 4998));
+    }
+    return m;
   }
 
   function addNode(kind, pos) {
@@ -271,7 +285,8 @@ export function initWorkflow(panel, editor, app) {
   function templates() {
     const s = app.cur();
     const periodic = s.cell && s.pbc.some(Boolean);
-    const calc = (extra = {}) => ({ calc: { ...app.calcSettings(), ...extra } });
+    const calc = (extra = {}) => { const c = { ...app.calcSettings(), ...extra }; delete c.md; return { calc: c }; };
+    const mdCalc = (md) => { const c = app.calcSettings(); return { calc: { ...c, md: mdDefaults({ ...c, md: { ...c.md, ...md } }, true) } }; };
     const st = { structure: app.structureToPlain(s) };
     const ml = app.calcSettings().backend === 'mlbasis';
     return [
@@ -291,6 +306,12 @@ export function initWorkflow(panel, editor, app) {
         graph: { nodes: { n1: { type: 'structure', pos: [0, 0], params: st }, n2: { type: 'values', label: 'cutoff (Ry)', pos: [0, 200], params: { values: ml ? [60, 80, 100, 120, 150, 200] : [25, 30, 40, 50, 60, 80] } },
           n3: { type: 'scf', pos: [290, 60], params: calc() }, n4: { type: 'plot', label: 'E per atom vs cutoff', pos: [580, 100], params: { tolerance: 0.001, per_atom: 'yes' } } },
         links: [['n1', 'structure', 'n3', 'structure'], ['n2', 'values', 'n3', 'ecut'], ['n2', 'values', 'n4', 'x'], ['n3', 'energy', 'n4', 'y']] } },
+      { id: 'md-temps', name: 'MD at several temperatures', desc: 'A 2×2×2 supercell, one MD per temperature (NVT Bussi), and ⟨E_pot⟩ per atom against T: its slope is the heat capacity. With LAMMPS or an ML potential, switch the MD node to NPT and plot volume for the thermal expansion.', needs: periodic,
+        graph: { nodes: { n1: { type: 'structure', pos: [0, 0], params: st }, n2: { type: 'supercell', pos: [260, 0], params: { na: 2, nb: 2, nc: 2 } },
+          n3: { type: 'values', label: 'T (K)', pos: [260, 200], params: { values: [300, 600, 900, 1200] } },
+          n4: { type: 'md', pos: [540, 60], params: mdCalc({ ensemble: 'nvt-bussi', steps: FORCE_FIELDS.has(app.calcSettings().backend) ? 5000 : 200, interval: FORCE_FIELDS.has(app.calcSettings().backend) ? 50 : 5 }) },
+          n5: { type: 'plot', label: '⟨E_pot⟩ per atom vs T', pos: [830, 100], params: { tolerance: 0, per_atom: 'yes' } } },
+        links: [['n1', 'structure', 'n2', 'structure'], ['n2', 'structure', 'n4', 'structure'], ['n3', 'values', 'n4', 'temperature'], ['n3', 'values', 'n5', 'x'], ['n4', 'energy', 'n5', 'y']] } },
       { id: 'blank', name: 'Empty workflow', desc: 'Start from the structure in Build and add nodes yourself.', needs: true,
         graph: { nodes: { n1: { type: 'structure', pos: [0, 0], params: st } }, links: [] } },
     ];
@@ -369,7 +390,8 @@ export function initWorkflow(panel, editor, app) {
     if (!sm || !Object.keys(sm).length) { // not run yet: what it will do
       const p = n?.params || {};
       if (kind === 'structure' && p.structure) return `${formulaOf(p.structure)} · ${p.structure.elements.length} atoms`;
-      if (p.calc) return `${p.calc.backend} @ ${p.calc.host || 'default host'} · Δk ${p.calc.kspacing}`;
+      if (p.calc && kind === 'md' && p.calc.md) return `${p.calc.backend} @ ${p.calc.host || 'default host'} · ${p.calc.md.ensemble} · ${p.calc.md.steps} × ${p.calc.md.timestep} fs`;
+      if (p.calc) return `${p.calc.backend} @ ${p.calc.host || 'default host'}${FORCE_FIELDS.has(p.calc.backend) ? '' : ` · Δk ${p.calc.kspacing}`}`;
       if (kind === 'values' && p.values) return p.values.join(', ');
       if (kind === 'scale' && p.n) return `${p.n} × ${p.quantity} ${p.min}–${p.max}`;
       if (kind === 'supercell' && p.na) return `${p.na}×${p.nb}×${p.nc}`;
@@ -377,7 +399,8 @@ export function initWorkflow(panel, editor, app) {
     }
     const num = (v, unit, d = 4) => (Array.isArray(v) ? `${v.length} values` : `${fmtNum(v, d)}${unit}`);
     if (kind === 'eos') return `V₀ ${fmtNum(sm.v0, 2)} Å³ · B₀ ${fmtNum(sm.b0, 1)} GPa`;
-    if (kind === 'plot') return sm.table?.converged_at != null ? `converged at ${fmtNum(sm.table.converged_at, 3)}` : sm.table ? `${sm.table.rows} points, not converged` : '';
+    if (kind === 'plot') return sm.table?.converged_at != null ? `converged at ${fmtNum(sm.table.converged_at, 3)}` : sm.table ? `${sm.table.rows} points${sm.table.tolerance === 0 ? '' : ', not converged'}` : '';
+    if (kind === 'md' && sm.temperature != null) return Array.isArray(sm.temperature) ? `${sm.temperature.length} runs · ⟨T⟩ ${sm.temperature.map((x) => Math.round(x)).join(', ')} K` : `⟨T⟩ ${Math.round(sm.temperature)} K · ⟨E⟩ ${fmtNum(sm.energy, 4)} eV`;
     if (kind === 'pick') return `#${sm.index} · ${num(sm.energy, ' eV')}`;
     if (kind === 'bands' && sm.bands) return sm.bands.metal ? 'metallic' : sm.bands.valence_only ? 'valence bands only' : `gap ${fmtNum(sm.bands.gap, 3)} eV ${sm.bands.direct ? 'direct' : 'indirect'}`;
     if (kind === 'nscf' && sm.dos) return sm.dos.metal ? 'metallic' : `gap ${fmtNum(sm.dos.gap, 3)} eV`;
@@ -498,6 +521,71 @@ export function initWorkflow(panel, editor, app) {
   function tplMenu(x, y) {
     showMenu(`<div class="mh">New workflow from a template</div>${templates().map((t) => `<button data-tpl="${t.id}" ${t.needs ? '' : 'disabled style="opacity:.5"'}><span>${esc(t.name)}<small>${esc(t.desc)}</small></span></button>`).join('')}`, x, y);
   }
+
+  // ---- touch: two fingers pinch and pan the graph; a double tap or a long press on empty space opens the node menu
+  const fingers = new Map();
+  let pinch = null, lastTap = null, hold = null;
+  const holdOff = () => { clearTimeout(hold); hold = null; };
+  const emptySpot = (e) => !e.target.closest('.wf-node, .wf-toolbar, .wf-legend, .wf-zoom, .wf-menu, .wf-empty, .port, path.hit');
+  editor.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch' || !W.graph) return;
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+    if (fingers.size === 2) {
+      holdOff();
+      if (W.drag?.kind === 'link') { W.drag = null; renderGraph(); } else W.drag = null; // the gesture replaces a one-finger drag
+      const [a, b] = [...fingers.values()];
+      const r = editor.getBoundingClientRect();
+      pinch = { d0: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, z0: W.view.z, vx: W.view.x, vy: W.view.y,
+        mx: (a[0] + b[0]) / 2 - r.left, my: (a[1] + b[1]) / 2 - r.top };
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (fingers.size > 2) { e.stopImmediatePropagation(); return; }
+    if (emptySpot(e)) {
+      const x = e.clientX, y = e.clientY;
+      hold = setTimeout(() => {
+        hold = null;
+        if (fingers.size !== 1 || (W.drag && W.drag.moved)) return;
+        W.drag = null;
+        const r = editor.getBoundingClientRect();
+        addMenu(x - r.left, y - r.top, toGraph({ clientX: x, clientY: y }));
+      }, 600);
+    }
+  }, { capture: true });
+  editor.addEventListener('pointermove', (e) => {
+    if (!fingers.has(e.pointerId)) return;
+    const [x0, y0] = fingers.get(e.pointerId);
+    if (Math.hypot(e.clientX - x0, e.clientY - y0) > 8) holdOff();
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+    if (!pinch || fingers.size < 2) return;
+    e.stopImmediatePropagation();
+    const [a, b] = [...fingers.values()];
+    const r = editor.getBoundingClientRect();
+    const mx = (a[0] + b[0]) / 2 - r.left, my = (a[1] + b[1]) / 2 - r.top;
+    const z = Math.max(0.3, Math.min(2, pinch.z0 * Math.hypot(a[0] - b[0], a[1] - b[1]) / pinch.d0));
+    const gx = (pinch.mx - pinch.vx) / pinch.z0, gy = (pinch.my - pinch.vy) / pinch.z0; // the graph point under the fingers stays under them
+    W.view.x = mx - gx * z; W.view.y = my - gy * z; W.view.z = z;
+    applyView();
+  }, { capture: true });
+  const fingerUp = (e) => {
+    if (!fingers.delete(e.pointerId)) return;
+    holdOff();
+    if (pinch) {
+      e.stopImmediatePropagation();
+      if (fingers.size < 2) { pinch = null; W.drag = null; }
+      return;
+    }
+    if (e.type === 'pointerup' && emptySpot(e) && W.graph) { // a double tap on empty space: the node menu, as a double click
+      const now = performance.now();
+      if (lastTap && now - lastTap.t < 350 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30) {
+        lastTap = null;
+        const r = editor.getBoundingClientRect();
+        setTimeout(() => addMenu(e.clientX - r.left, e.clientY - r.top, toGraph(e)), 0);
+      } else lastTap = { t: now, x: e.clientX, y: e.clientY };
+    }
+  };
+  editor.addEventListener('pointerup', fingerUp, { capture: true });
+  editor.addEventListener('pointercancel', fingerUp, { capture: true });
 
   // ---- pointer interactions
   editor.addEventListener('pointerdown', (e) => {
@@ -750,10 +838,16 @@ export function initWorkflow(panel, editor, app) {
         + row('Basis', sel('data-ck', 'basis', [['bond', 'bond functions'], ['per-atom', 's and p on every atom']], c.basis))
         + row('Cutoff (Ry)', `<input type="number" data-ck="ecut" data-kind="float" value="${c.ecut ?? 100}" min="20" max="400" ${lock} />`);
     } else {
-      code = (CODE_FIELDS[c.backend] || []).map(([key, lab, kind, , opts]) => {
+      const lj = c.backend === 'lammps' && !(c.settings || {}).library; // Lennard-Jones: its ε, σ and cutoff
+      code = (CODE_FIELDS[c.backend] || []).filter(([key]) => lj || c.backend !== 'lammps' || !/^(lj_|cutoff)/.test(key)).map(([key, lab, kind, , opts]) => {
         const v = (c.settings || {})[key];
         if (kind === 'library') {
-          const libs = Object.entries(info?.libraries || {}).filter(([, l]) => (l.formats || []).includes(c.backend === 'abinit' ? 'psp8' : 'upf'));
+          const fmt = { abinit: 'psp8', lammps: 'lammps' }[c.backend] || 'upf';
+          const libs = Object.entries(info?.libraries || {}).filter(([, l]) => (l.formats || []).includes(fmt));
+          if (c.backend === 'lammps') {
+            return row(lab, sel('data-cs', key, [['auto', 'auto (a potential with every element)'], ['', 'Lennard-Jones (ε, σ below)'],
+              ...libs.map(([id, l]) => [id, `${l.name} · ${(l.elements || []).join(' ')}`])], v ?? ''));
+          }
           return row(lab, sel('data-cs', key, [['auto', 'auto (SSSP first)'], ...libs.map(([id, l]) => [id, `${l.name} · ${l.functional}`])], v || 'auto'));
         }
         if (kind === 'select') return row(lab, sel('data-cs', key, opts.map((o) => [o, o === '' ? 'default' : o]), v ?? ''));
@@ -765,16 +859,35 @@ export function initWorkflow(panel, editor, app) {
         + row('Max. steps', `<input type="number" data-ck="steps" data-kind="int" value="${c.steps ?? 30}" min="1" max="500" ${lock} />`)
       : n.type === 'bands' ? row('k-path', `<input data-ck="path" data-kind="text" value="${esc(c.path || '')}" placeholder="auto (from the lattice)" maxlength="64" spellcheck="false" ${lock} />`)
         + row('Points along it', sel('data-ck', 'path_density', [[10, 'coarse'], [20, 'normal'], [40, 'fine']], c.path_density ?? 20))
-        : n.type === 'nscf' ? row('NSCF mesh', sel('data-ck', 'nscf_factor', [2, 3, 4, 6].map((f) => [f, `${f} × the SCF mesh`]), c.nscf_factor ?? 2)) : '';
+        : n.type === 'nscf' ? row('NSCF mesh', sel('data-ck', 'nscf_factor', [2, 3, 4, 6].map((f) => [f, `${f} × the SCF mesh`]), c.nscf_factor ?? 2))
+          : n.type === 'md' ? mdRows(c, lock, sel, row) : '';
+    const ff = FORCE_FIELDS.has(c.backend);
     return `<div class="wf-params">
       ${row('Host', sel('data-ck', 'host', [['', `default${hosts.length ? '' : ''}`], ...hosts.map((h) => [h.name, `${h.label}${h.state === 'error' ? ' — not reachable' : ''}`])], c.host || ''))}
       ${row('Code', sel('data-ck', 'backend', backends.map((b) => [b.name, b.label]), c.backend))}
-      ${row('k-spacing Δk (Å⁻¹)', sel('data-ck', 'kspacing', KSPACINGS.map((k) => [k, k.toFixed(2)]).concat(KSPACINGS.includes(c.kspacing) ? [] : [[c.kspacing, String(c.kspacing)]]), c.kspacing))}
-      ${row('SCF threshold', sel('data-ck', 'thr', [1e-5, 1e-6, 1e-7, 1e-8, 1e-9].map((x) => [x, x.toExponential(0)]).concat([1e-5, 1e-6, 1e-7, 1e-8, 1e-9].includes(c.thr) ? [] : [[c.thr, String(c.thr)]]), c.thr))}
+      ${ff ? '' : row('k-spacing Δk (Å⁻¹)', sel('data-ck', 'kspacing', KSPACINGS.map((k) => [k, k.toFixed(2)]).concat(KSPACINGS.includes(c.kspacing) ? [] : [[c.kspacing, String(c.kspacing)]]), c.kspacing))}
+      ${ff ? '' : row('SCF threshold', sel('data-ck', 'thr', [1e-5, 1e-6, 1e-7, 1e-8, 1e-9].map((x) => [x, x.toExponential(0)]).concat([1e-5, 1e-6, 1e-7, 1e-8, 1e-9].includes(c.thr) ? [] : [[c.thr, String(c.thr)]]), c.thr))}
       ${code}${task}
-      ${row('Processes × threads', `<div class="triple" style="grid-template-columns:1fr 1fr 1fr"><input type="number" data-cr="mpi" min="1" max="1024" value="${r.mpi ?? 1}" ${c.backend === 'mlbasis' ? 'disabled' : lock} title="MPI processes" /><input type="number" data-cr="threads" min="1" max="256" value="${r.threads ?? ''}" placeholder="host" ${lock} title="threads per process" />${sel('data-cr', 'accelerator', [['cpu', 'CPU'], ['gpu', 'GPU']], r.accelerator || 'cpu')}</div>`)}
+      ${row('Processes × threads', `<div class="triple" style="grid-template-columns:1fr 1fr 1fr"><input type="number" data-cr="mpi" min="1" max="1024" value="${ff ? 1 : (r.mpi ?? 1)}" ${c.backend === 'mlbasis' || ff ? 'disabled' : lock} title="${ff ? 'force fields run as one process: use threads or a GPU' : 'MPI processes'}" /><input type="number" data-cr="threads" min="1" max="256" value="${r.threads ?? ''}" placeholder="host" ${lock} title="threads per process" />${sel('data-cr', 'accelerator', [['cpu', 'CPU'], ['gpu', 'GPU']], r.accelerator || 'cpu')}</div>`)}
       <div class="btn-row"><button class="btn small" data-p="from-calcul" ${lock}>Copy the settings from Calcul</button></div>
-      <div class="muted small">Optional inputs <i>kspacing</i> and <i>ecut</i> override these settings; linked to a list of values they run this node once per value. Compute resources do not count for reusing results.</div></div>`;
+      <div class="muted small">Optional inputs ${n.type === 'md' ? '<i>temperature</i>, ' : ''}<i>kspacing</i> and <i>ecut</i>${ff ? ' (not used by force fields)' : ''} override these settings; linked to a list of values they run this node once per value. Compute resources do not count for reusing results.</div></div>`;
+  }
+
+  function mdRows(c, lock, sel, row) {
+    const m = mdDefaults({ ...c, md: c.md });
+    const ff = FORCE_FIELDS.has(c.backend);
+    const linkedT = W.graph.links.some((l) => l.to === W.sel && l.in === 'temperature');
+    const ok = (e) => (e !== 'nvt-nh' || c.backend === 'lammps') && (e !== 'npt' || ff);
+    const num = (key, lab, attrs, kind = 'float') => row(lab, `<input type="number" data-md="${key}" data-kind="${kind}" value="${m[key]}" ${attrs} ${lock} />`);
+    const ps = (m.steps * m.timestep) / 1000;
+    return `${row('Ensemble', `<select data-md="ensemble" ${lock}>${Object.entries(ENSEMBLES).map(([k, l]) => `<option value="${k}" ${k === m.ensemble ? 'selected' : ''} ${ok(k) ? '' : 'disabled'}>${esc(l)}</option>`).join('')}</select>`)}
+      ${linkedT ? row('Temperature (K)', '<input disabled value="from the temperature input" />') : num('temperature', 'Temperature (K)', 'min="0" max="10000" step="10"')}
+      ${num('timestep', 'Time step (fs)', 'min="0.05" max="10" step="0.25"')}
+      ${num('steps', 'Steps', `min="1" max="${ff ? 2000000 : 5000}" step="100"`, 'int')}
+      ${num('interval', 'Frame every (steps)', 'min="1" step="1"', 'int')}
+      ${m.ensemble !== 'nve' ? num('tau_t', 'Thermostat time (fs)', 'min="1" step="10"') : ''}
+      ${m.ensemble === 'npt' ? num('pressure', 'Pressure (GPa)', 'step="0.1"') + num('tau_p', 'Barostat time (fs)', 'min="10" step="100"') : ''}
+      <div class="muted small">${ps < 1 ? `${(ps * 1000).toFixed(0)} fs` : `${ps.toFixed(ps < 10 ? 2 : 0)} ps`}, ${Math.floor(m.steps / m.interval) + 1} frames${ff ? '' : '; every step is a full SCF'}. NPT needs a cell periodic along a, b and c.</div>`;
   }
   function solverInfoCached(host, backend) {
     const key = `${host || ''}/${backend}`;
@@ -794,7 +907,7 @@ export function initWorkflow(panel, editor, app) {
       if (o.type === 'number' && out.table?.summary) continue; // the fit summary below has them
       if (o.type === 'number') {
         if (Array.isArray(v)) kvs.push(`<div class="kv" style="grid-column:span 2"><span>${esc(o.name)} (${v.length})</span><b title="${esc(v.join(', '))}">${v.map((x) => fmtNum(x, 4)).join(', ')}</b></div>`);
-        else kvs.push(`<div class="kv"><span>${esc(o.name)}${{ energy: ' (eV)', e0: ' (eV)', v0: ' (Å³)', b0: ' (GPa)', gap: ' (eV)' }[o.name] || ''}</span><b>${fmtNum(v, o.name === 'b0' ? 1 : 4)}</b></div>`);
+        else kvs.push(`<div class="kv"><span>${esc(o.name)}${{ energy: n.type === 'md' ? ' ⟨E_pot⟩ (eV)' : ' (eV)', e0: ' (eV)', v0: ' (Å³)', b0: ' (GPa)', gap: ' (eV)', temperature: ' ⟨T⟩ (K)', pressure: ' ⟨P⟩ (GPa)', volume: ' (Å³)' }[o.name] || ''}</span><b>${fmtNum(v, o.name === 'b0' || o.name === 'temperature' ? 1 : 4)}</b></div>`);
       } else if (o.type === 'structure') {
         const list = Array.isArray(v) ? v : null;
         kvs.push(`<div class="kv"><span>${esc(o.name)}</span><b>${list ? `${list.length} structures` : `${esc(formulaOf(v))}, ${v.elements.length} atoms`}</b></div>`);
@@ -980,14 +1093,32 @@ export function initWorkflow(panel, editor, app) {
       const src = (sock) => { const l = W.graph.links.find((x) => x.to === W.sel && x.in === sock); if (!l) return sock; const m = W.graph.nodes[l.from]; return m.label || `${l.out} (${W.types[m.type].label})`; };
       const xl = src('x'), yl = src('y');
       const t = out.table;
-      W.charts.push(chart(host, { title: n.label || `${yl} against ${xl}`, subtitle: t.converged_at != null ? `within ${t.tolerance} ${per} of the last point from x = ${fmtNum(t.converged_at, 3)}` : 'not converged within the tolerance',
-        x: { label: xl }, y: { label: `${yl}${per === 'eV/atom' ? ' per atom' : ''} (${per})` }, markers: true, csvName: 'convergence', series: [{ name: yl, x: rows.map((r) => r[0]), y: rows.map((r) => r[1]) }],
+      const conv = t.tolerance > 0; // tolerance 0: a plain plot of y against x
+      W.charts.push(chart(host, { title: n.label || `${yl} against ${xl}`, subtitle: !conv ? `${rows.length} points` : t.converged_at != null ? `within ${t.tolerance} ${per} of the last point from x = ${fmtNum(t.converged_at, 3)}` : 'not converged within the tolerance',
+        x: { label: xl }, y: { label: `${yl}${per.endsWith('/atom') ? ' per atom' : ''}${per ? ` (${per})` : ''}` }, markers: true, csvName: conv ? 'convergence' : 'plot', series: [{ name: yl, x: rows.map((r) => r[0]), y: rows.map((r) => r[1]) }],
         vlines: t.converged_at != null ? [{ x: t.converged_at, label: 'converged' }] : [] }));
       const d = (t.deltas || []).map((v, i) => [rows[i][0], Math.abs(v ?? NaN) * 1000]).filter((r, i) => i < rows.length - 1 && r[1] > 0);
-      if (d.length > 1) {
+      if (conv && per.startsWith('eV') && d.length > 1) {
         W.charts.push(chart(host, { title: 'Distance to the last point', subtitle: `|Δ| in meV${per === 'eV/atom' ? ' per atom' : ''}, log scale; the dashed line is the tolerance`,
           x: { label: xl }, y: { label: `|Δ| (meV${per === 'eV/atom' ? '/atom' : ''})`, log: true }, markers: true, csvName: 'convergence-delta',
           series: [{ name: '|Δ|', x: d.map((r) => r[0]), y: d.map((r) => r[1]) }], hlines: [{ y: t.tolerance * 1000, label: 'tolerance' }] }));
+      }
+    } else if (out.trajectory?.time?.length) { // MD: temperature and energies against time
+      const tr = out.trajectory, ps = tr.time.map((x) => x / 1000);
+      const nAt = out._meta?.atoms || 1;
+      W.charts.push(chart(host, { title: 'Temperature', subtitle: `${ENSEMBLES[tr.ensemble] || tr.ensemble || 'MD'}, target ${Math.round(tr.target_T)} K; ⟨T⟩ ${fmtNum(out.temperature, 1)} ± ${fmtNum(tr.T_std, 1)} K over the second half`,
+        x: { label: 'Time (ps)' }, y: { label: 'T (K)' }, csvName: 'md-temperature', series: [{ name: 'T', x: ps, y: tr.temperature || [] }],
+        hlines: tr.target_T != null && tr.ensemble !== 'nve' ? [{ y: tr.target_T, label: 'target' }] : [] }));
+      if (tr.energy?.length) {
+        const e0 = tr.etot?.[0] ?? tr.energy[0];
+        const series = [{ name: 'E_pot', x: ps, y: tr.energy.map((v) => 1000 * (v - e0) / nAt) }];
+        if (tr.etot?.length) series.push({ name: 'E_tot', x: ps, y: tr.etot.map((v) => 1000 * (v - e0) / nAt) });
+        W.charts.push(chart(host, { title: 'Energies', subtitle: `per atom, from the first total energy${tr.drift != null ? `; drift ${fmtNum(tr.drift * 1000, 3)} meV/atom/ps` : ''}`,
+          x: { label: 'Time (ps)' }, y: { label: 'E (meV/atom)' }, csvName: 'md-energies', series }));
+      }
+      if (tr.volume?.length && tr.ensemble === 'npt') {
+        W.charts.push(chart(host, { title: 'Volume', subtitle: `⟨V⟩ ${fmtNum(out.volume, 5)} Å³, ⟨P⟩ ${fmtNum(out.pressure, 3)} GPa`, x: { label: 'Time (ps)' }, y: { label: 'V (Å³)' },
+          csvName: 'md-volume', series: [{ name: 'V', x: ps, y: tr.volume }] }));
       }
     } else if (out.trajectory?.energy?.length) {
       const e = out.trajectory.energy;
@@ -1061,7 +1192,9 @@ export function initWorkflow(panel, editor, app) {
       mutate((g) => {
         const old = g.nodes[W.sel].params.calc || {};
         const keep = Object.fromEntries(['fmax', 'steps', 'path', 'path_density', 'nscf_factor'].filter((k) => old[k] != null).map((k) => [k, old[k]]));
-        g.nodes[W.sel].params.calc = { ...app.calcSettings(), ...(kind === 'relax' || kind === 'bands' || kind === 'nscf' ? keep : {}) };
+        const c = { ...app.calcSettings(), ...(kind === 'relax' || kind === 'bands' || kind === 'nscf' ? keep : {}) };
+        if (kind === 'md') c.md = mdDefaults(c, true); else delete c.md;
+        g.nodes[W.sel].params.calc = c;
       });
       return;
     }
@@ -1110,9 +1243,17 @@ export function initWorkflow(panel, editor, app) {
         if (key === 'backend' || key === 'host') { // settings of another code do not carry over
           delete cc.settings; delete cc.network; delete cc.basis; delete cc.method; delete cc.ecut;
           if (cc.backend !== 'mlbasis') cc.settings = CODE_FIELDS[cc.backend]?.some((f) => f[2] === 'library') ? { library: 'auto' } : {};
-          if (cc.backend === 'mlbasis' && cc.resources) cc.resources.mpi = 1;
+          if ((cc.backend === 'mlbasis' || FORCE_FIELDS.has(cc.backend)) && cc.resources) cc.resources.mpi = 1;
+          if (g.nodes[W.sel].type === 'md') cc.md = mdDefaults(cc, true);
         }
       });
+      return;
+    }
+    if (el.dataset.md) {
+      const key = el.dataset.md;
+      const v = key === 'ensemble' ? el.value : parse(el.dataset.kind);
+      if (v == null || (typeof v === 'number' && !Number.isFinite(v))) { renderPanel(); return; }
+      mutate((g) => { const cc = g.nodes[W.sel].params.calc; cc.md = { ...mdDefaults(cc), [key]: v }; });
       return;
     }
     if (el.dataset.cs) {

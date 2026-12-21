@@ -1,5 +1,6 @@
 // MaterialBuilder application: state, UI wiring, editing tools.
 import { LOCKED } from './auth.js'; // first: takes the access token out of the address
+import { isTouchUI, setTouch, touchSetting } from './touch.js'; // the touch layout on an iPad, and the offline copy
 import { Viewer } from './viewer.js';
 import { Structure, v, cellFromParams, cellParams, suggestPosition, saturateWithHydrogen, openValence, angle, dihedral } from './structure.js';
 import { element, ELEMENTS, normalizeSymbol } from './elements.js';
@@ -39,6 +40,7 @@ const state = {
   version: 0,
   playing: null,
   shiftHeld: false,
+  touchMulti: false, // touch layout: taps add to the selection and a drag draws a box, as ⇧ does with a mouse
   hoverAtom: -1,
   drag: null,
   box: null,
@@ -154,10 +156,12 @@ function setSelection(indices) {
 }
 
 const MODE_INFO = {
-  select: ['Select', 'Drag to rotate · right-drag to pan · scroll to zoom · <b>⇧-drag</b> box select · <b>double-click</b> selects a fragment'],
-  add: ['Add atom', 'Click an atom to bond a new <b>{el}</b> to it · click empty space to attach to the closest open atom'],
-  delete: ['Delete', 'Click atoms to delete them · <b>⇧-click</b> also removes bonded hydrogens'],
-  move: ['Move', 'Drag an atom (or the selection) in the screen plane'],
+  select: ['Select', 'Drag to rotate · right-drag to pan · scroll to zoom · <b>⇧-drag</b> box select · <b>double-click</b> selects a fragment',
+    'One finger rotates · <b>two fingers</b> pinch and pan · <b>double-tap</b> selects a fragment · <b>press and hold</b> an atom for its actions'],
+  add: ['Add atom', 'Click an atom to bond a new <b>{el}</b> to it · click empty space to attach to the closest open atom',
+    'Tap an atom to bond a new <b>{el}</b> to it · tap empty space to attach to the closest open atom'],
+  delete: ['Delete', 'Click atoms to delete them · <b>⇧-click</b> also removes bonded hydrogens', 'Tap atoms to delete them'],
+  move: ['Move', 'Drag an atom (or the selection) in the screen plane', 'Drag an atom (or the selection) with one finger · two fingers move the camera'],
 };
 
 function setMode(mode) {
@@ -175,7 +179,8 @@ function setMode(mode) {
 
 function showHint() {
   const h = $('#mode-hint');
-  h.innerHTML = MODE_INFO[state.mode][1].replace('{el}', `${element(state.element).name}`);
+  const info = MODE_INFO[state.mode];
+  h.innerHTML = (isTouchUI() && info[2] ? info[2] : info[1]).replace('{el}', `${element(state.element).name}`);
   h.classList.add('show');
   clearTimeout(showHint.t);
   showHint.t = setTimeout(() => h.classList.remove('show'), 5000);
@@ -660,7 +665,7 @@ function openAttachChooser(p, x, y) {
 // viewport interaction
 // ======================================================================
 function updateControls() {
-  const block = (state.shiftHeld && state.mode === 'select') || (state.mode === 'move' && state.hoverAtom >= 0) || !!state.drag;
+  const block = ((state.shiftHeld || state.touchMulti) && state.mode === 'select') || (state.mode === 'move' && state.hoverAtom >= 0) || !!state.drag;
   viewer.controls.enabled = !block;
 }
 
@@ -691,8 +696,9 @@ viewer.addEventListener('pick', (e) => {
     const now = performance.now();
     if (atom >= 0 && state.lastPick.atom === atom && now - state.lastPick.t < 350) { selectFragment(atom); state.lastPick = { atom: -1, t: 0 }; return; }
     state.lastPick = { atom, t: now };
-    if (atom < 0) { if (!ev.shiftKey && !ev.metaKey) setSelection([]); return; }
-    if (ev.shiftKey || ev.metaKey || ev.ctrlKey) toggleSelect(atom);
+    const add = ev.shiftKey || ev.metaKey || ev.ctrlKey || state.touchMulti;
+    if (atom < 0) { if (!add) setSelection([]); return; }
+    if (add) toggleSelect(atom);
     else setSelection([atom]);
     switchTab('atom', false);
   } else if (state.mode === 'add') {
@@ -714,7 +720,7 @@ viewer.addEventListener('atomdown', (e) => {
     ev.target.setPointerCapture?.(ev.pointerId);
     $('#viewport').classList.add('dragging');
     updateControls();
-  } else if (state.mode === 'select' && ev.shiftKey) {
+  } else if (state.mode === 'select' && (ev.shiftKey || state.touchMulti)) {
     state.box = { x: ev.clientX, y: ev.clientY };
     ev.target.setPointerCapture?.(ev.pointerId);
   }
@@ -738,6 +744,19 @@ viewer.addEventListener('drag', (e) => {
     Object.assign(b.style, { display: 'block', left: `${x0 - vp.left}px`, top: `${y0 - vp.top}px`, width: `${Math.abs(ev.clientX - state.box.x)}px`, height: `${Math.abs(ev.clientY - state.box.y)}px` });
     state.box.x1 = ev.clientX; state.box.y1 = ev.clientY;
   }
+});
+
+// a second finger on the screen: the camera takes over; a move or a box in progress is dropped, not committed
+viewer.addEventListener('multitouch', () => {
+  if (state.drag) {
+    const g = state.drag;
+    state.drag = null;
+    $('#viewport').classList.remove('dragging');
+    viewer.setStructure(g.base);
+    viewer.setSelection(state.selection);
+  }
+  if (state.box) { state.box = null; $('#select-box').style.display = 'none'; }
+  viewer.controls.enabled = true; // pinch and two-finger pan work in every mode
 });
 
 viewer.addEventListener('dragend', () => {
@@ -1274,7 +1293,32 @@ const COMMANDS = {
   'toggle-projection': () => setProjection(viewer.settings.projection === 'perspective' ? 'orthographic' : 'perspective'),
   'toggle-theme': () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'),
   help: helpDialog,
+  'touch-layout': () => {
+    const next = { auto: 'on', on: 'off', off: 'auto' }[touchSetting()];
+    setTouch(next);
+    toast(`Touch layout: ${next}${next === 'auto' ? (isTouchUI() ? ' (on: touch screen)' : ' (off: no touch screen)') : ''}`);
+  },
+  'touch-multi': () => {
+    state.touchMulti = !state.touchMulti;
+    $('#touch-multi').classList.toggle('active', state.touchMulti);
+    if (state.touchMulti && state.mode !== 'select') setMode('select');
+    updateControls();
+    toast(state.touchMulti ? 'Multi-select: taps add to the selection, a drag draws a box' : 'Multi-select off');
+  },
+  'toggle-panel': () => {
+    document.body.classList.toggle('panel-hidden');
+    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  },
 };
+
+function syncTouch() {
+  const el = $('#touch-state');
+  if (el) el.textContent = touchSetting() === 'auto' ? `auto · ${isTouchUI() ? 'on' : 'off'}` : touchSetting();
+  if (!isTouchUI() && state.touchMulti) { state.touchMulti = false; $('#touch-multi')?.classList.remove('active'); updateControls(); }
+  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+}
+window.addEventListener('touchui', syncTouch);
+syncTouch();
 
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-cmd]');
@@ -1388,7 +1432,7 @@ setMode('select');
   state.frames = [start];
   viewer.setStructure(start, { fit: true });
   updateAll();
-  setStatus('Ready — drag to rotate, scroll to zoom. Press ? for help.');
+  setStatus(isTouchUI() ? 'Ready — one finger rotates, two fingers pinch and pan; press and hold an atom for its actions.' : 'Ready — drag to rotate, scroll to zoom. Press ? for help.');
 })();
 
 // expose for debugging in the console
@@ -1439,7 +1483,7 @@ function setAppMode(mode) {
   setSelection([]);
   if (mode === 'calc') { setStatus('Calcul: set up and run calculations — the structure is read-only'); calcPanel.enter(); }
   if (mode === 'analyse') { setStatus('Analyse: plots, exports and movies — the structure is read-only'); analysePanel.enter(); }
-  if (mode === 'workflow') { setStatus('Workflow: drag from an output to an input to link nodes, double-click for a new node — the structure is read-only'); workflowPanel.enter(); }
+  if (mode === 'workflow') { setStatus(isTouchUI() ? 'Workflow: drag from an output to an input to link nodes, double-tap or press and hold for a new node, pinch to zoom' : 'Workflow: drag from an output to an input to link nodes, double-click for a new node — the structure is read-only'); workflowPanel.enter(); }
 }
 
 document.addEventListener('click', (e) => {

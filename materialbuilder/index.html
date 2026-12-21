@@ -2,7 +2,15 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <!-- web app: full screen from the home screen of an iPad or phone -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="MaterialBuilder" />
+  <meta name="theme-color" content="#10151f" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <!-- Optional CORS proxy for static hosting (see worker/cors-proxy.js), e.g. https://mb-proxy.<you>.workers.dev -->
   <meta name="mb-proxy" content="" />
   <title>MaterialBuilder — atomic structure workbench</title>
@@ -79,6 +87,8 @@
             <hr />
             <button data-cmd="toggle-projection"><span>Toggle orthographic</span><kbd>O</kbd></button>
             <button data-cmd="toggle-theme"><span>Toggle light / dark</span></button>
+            <hr />
+            <button data-cmd="touch-layout" title="Bigger buttons and touch gestures; automatic on an iPad"><span>Touch layout</span><span class="sub" id="touch-state">auto</span></button>
           </div>
         </div>
         <span class="mode-sep"></span>
@@ -108,6 +118,7 @@
         <button class="icon-btn" data-cmd="open" title="Open file (⌘O)"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
         <button class="icon-btn" data-cmd="screenshot" title="Save image"><svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></button>
         <button class="icon-btn" data-cmd="toggle-theme" title="Light / dark"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+        <button class="icon-btn touch-only" data-cmd="toggle-panel" title="Show or hide the side panel"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
         <button class="icon-btn" data-cmd="help" title="Help &amp; shortcuts (?)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg></button>
       </div>
     </header>
@@ -126,6 +137,9 @@
         </button>
         <button class="tool" data-mode="move" data-tip="Move atoms  (M)&#10;Drag an atom (or the selection)&#10;in the screen plane">
           <svg viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3"/></svg>
+        </button>
+        <button class="tool touch-only" data-cmd="touch-multi" id="touch-multi" data-tip="Multi-select&#10;Taps add to the selection, a drag draws a box">
+          <svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="2" stroke-dasharray="3 2.6"/><path d="M10 9l5 4-2.2.6 1.4 2.8-1.3.6-1.4-2.8L10 15.6z" fill="currentColor" stroke="none"/></svg>
         </button>
         <span class="rail-sep"></span>
         <button class="tool" data-cmd="add-precise" data-tip="Add atom at exact coordinates  (⇧A)">

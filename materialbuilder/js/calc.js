@@ -37,7 +37,7 @@ const MODEL_NOTES = {
   '0.3.0': 'CHGNet 0.3.0: Materials Project trajectories (PBE), with magnetic moments', '0.2.0': 'CHGNet 0.2.0',
   '7net-0': 'SevenNet-0: MPtrj (PBE)', '7net-l3i5': 'SevenNet-l3i5: MPtrj, higher order; slower', '7net-mf-ompa': 'SevenNet-MF-ompa: OMat24 + MPtrj + Alexandria (MPA fidelity)',
 };
-const ENSEMBLES = { nve: 'NVE (velocity Verlet)', 'nvt-langevin': 'NVT Langevin', 'nvt-bussi': 'NVT Bussi (CSVR)', 'nvt-nh': 'NVT Nosé–Hoover', npt: 'NPT (isotropic)' };
+export const ENSEMBLES = { nve: 'NVE (velocity Verlet)', 'nvt-langevin': 'NVT Langevin', 'nvt-bussi': 'NVT Bussi (CSVR)', 'nvt-nh': 'NVT Nosé–Hoover', npt: 'NPT (isotropic)' };
 const LIB_ORDER = ['sssp-1.3-pbe-efficiency', 'sssp-1.3-pbe-precision', 'dojo-nc-sr-0.5-pbe-standard', 'dojo-nc-sr-0.4-pbe-standard',
   'pslibrary-1.0.0-pbe-paw-high', 'gbrv-1.5-pbe', 'sg15-1.2'];
 const LIB_FORMAT = { qe: 'upf', abinit: 'psp8', lammps: 'lammps' };
@@ -718,9 +718,12 @@ export function initCalc(root, app) {
     if (isML()) Object.assign(out, { network: 'auto', basis: S.basis, method: S.method, ecut: S.ecut });
     else {
       const set = Object.fromEntries(Object.entries(S.code[S.backend] || {}).filter(([k, x]) => k !== 'library' && x !== '' && x != null && !Number.isNaN(x)));
-      if ((CODE_FIELDS[S.backend] || []).some((f) => f[2] === 'library')) set.library = S.code[S.backend]?.library || 'auto';
+      const want = S.code[S.backend]?.library;
+      // '' is Lennard-Jones for LAMMPS (no library); otherwise an empty choice means the automatic one
+      if ((CODE_FIELDS[S.backend] || []).some((f) => f[2] === 'library') && !(want === '' && S.backend === 'lammps')) set.library = want || 'auto';
       out.settings = set;
     }
+    out.md = { ...S.md }; // used by an MD node only
     return out;
   }
 

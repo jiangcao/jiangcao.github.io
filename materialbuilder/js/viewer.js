@@ -661,16 +661,46 @@ export class Viewer extends EventTarget {
   bindPointer() {
     const el = this.renderer.domElement;
     let down = null;
+    const touches = new Map(); // fingers on the screen: two or more are a camera gesture (pinch, pan), never a click
+    let press = null; // long-press timer (touch): the context menu, as a right click
+    const LONG_PRESS = 550;
+    const cancelPress = () => { clearTimeout(press); press = null; };
+    const hoverOff = () => {
+      this.setHover(-1);
+      this.dispatchEvent(Object.assign(new Event('hover'), { displayIndex: -1, atom: -1 }));
+    };
     // capture phase: runs before the camera controls, so tools can disable them in time
     el.addEventListener('pointerdown', (e) => {
-      down = { x: e.clientX, y: e.clientY, button: e.button, moved: false };
+      if (e.pointerType === 'touch') {
+        touches.set(e.pointerId, [e.clientX, e.clientY]);
+        if (touches.size > 1) { // a second finger: the camera takes over, a tool drag in progress is dropped
+          cancelPress();
+          if (down) down.moved = true;
+          hoverOff();
+          this.dispatchEvent(Object.assign(new Event('multitouch'), { originalEvent: e }));
+          return;
+        }
+        const x = e.clientX, y = e.clientY;
+        press = setTimeout(() => {
+          press = null;
+          if (!down || down.moved || touches.size !== 1) return;
+          down.moved = true; // not a tap any more
+          down.long = true;
+          const di = this.pick(x, y);
+          hoverOff();
+          this.dispatchEvent(Object.assign(new Event('context'), { originalEvent: { clientX: x, clientY: y, button: 2, pointerType: 'touch', preventDefault() {} }, displayIndex: di, atom: this.display[di]?.atom ?? -1 }));
+        }, LONG_PRESS);
+      }
+      down = { x: e.clientX, y: e.clientY, button: e.button, moved: false, touch: e.pointerType === 'touch' };
       const di = this.pick(e.clientX, e.clientY);
       this.dispatchEvent(Object.assign(new Event('atomdown'), { originalEvent: e, displayIndex: di, atom: this.display[di]?.atom ?? -1 }));
     }, { capture: true });
     el.addEventListener('pointermove', (e) => {
-      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) down.moved = true;
+      if (e.pointerType === 'touch' && touches.has(e.pointerId)) touches.set(e.pointerId, [e.clientX, e.clientY]);
+      if (touches.size > 1) return;
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > (down.touch ? 8 : 4)) { down.moved = true; cancelPress(); }
       if (e.buttons && down?.moved) {
-        this.dispatchEvent(Object.assign(new Event('drag'), { originalEvent: e }));
+        if (!down.long) this.dispatchEvent(Object.assign(new Event('drag'), { originalEvent: e }));
         return;
       }
       if (this._hoverRAF) return;
@@ -681,23 +711,30 @@ export class Viewer extends EventTarget {
         this.dispatchEvent(Object.assign(new Event('hover'), { originalEvent: e, displayIndex: di, atom: this.display[di]?.atom ?? -1 }));
       });
     });
-    el.addEventListener('pointerleave', () => {
-      this.setHover(-1);
-      this.dispatchEvent(Object.assign(new Event('hover'), { displayIndex: -1, atom: -1 }));
+    el.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'touch') return; // a finger lifted: pointerup handles it
+      hoverOff();
     });
-    el.addEventListener('pointerup', (e) => {
-      if (!down) return;
-      const wasClick = !down.moved;
+    const lift = (e) => {
+      const wasTouch = touches.delete(e.pointerId);
+      cancelPress();
+      if (wasTouch && touches.size > 0) return; // the last finger of a gesture ends it
+      if (!down) { if (wasTouch) hoverOff(); return; }
+      const wasClick = !down.moved && e.type === 'pointerup';
       const button = down.button;
       down = null;
       this.dispatchEvent(Object.assign(new Event('dragend'), { originalEvent: e }));
-      if (!wasClick || button !== 0) return;
-      const di = this.pick(e.clientX, e.clientY);
-      this.dispatchEvent(Object.assign(new Event('pick'), { originalEvent: e, displayIndex: di, atom: this.display[di]?.atom ?? -1 }));
-    });
+      if (wasClick && button === 0) {
+        const di = this.pick(e.clientX, e.clientY);
+        this.dispatchEvent(Object.assign(new Event('pick'), { originalEvent: e, displayIndex: di, atom: this.display[di]?.atom ?? -1 }));
+      }
+      if (wasTouch) setTimeout(hoverOff, 900); // no hover on a touch screen: the atom's tip stays a moment after the tap
+    };
+    el.addEventListener('pointerup', lift);
+    el.addEventListener('pointercancel', lift);
     el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      if (down?.moved) return;
+      if (down?.moved || down?.touch) return; // a touch screen opens it by a long press
       const di = this.pick(e.clientX, e.clientY);
       this.dispatchEvent(Object.assign(new Event('context'), { originalEvent: e, displayIndex: di, atom: this.display[di]?.atom ?? -1 }));
     });

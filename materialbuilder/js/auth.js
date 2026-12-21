@@ -15,7 +15,10 @@ const KEY = 'mb-token';
 
 export const hasToken = () => !!sessionStorage.getItem(KEY);
 
-export const LOCKED = 'The calculation and database services are locked: open the address that server.py printed in its terminal (it contains your access token).';
+export const LOCKED = ['localhost', '127.0.0.1'].includes(location.hostname)
+  ? 'The calculation and database services are locked: open the address that server.py printed in its terminal (it contains your access token).'
+  // a hosted copy (GitHub Pages, the web app on an iPad): server.py answers only on the computer it runs on
+  : 'Calculations and workflows run through server.py on your own computer: open the address it prints, in a browser on that computer. This copy builds, views and analyses structures and searches the open databases.';
 
 /** fetch() for this server's API only; adds the token. */
 export function apiFetch(url, opts = {}) {

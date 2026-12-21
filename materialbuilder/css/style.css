@@ -589,3 +589,75 @@ body[data-app-mode="workflow"] .wf-editor.show3d ~ .wf-back { display: inline-fl
 .orb-legend { display: flex; gap: 14px; margin: 8px 0; color: var(--muted); font-size: 12px; }
 .orb-legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -2px; }
 .orb-note { margin: 4px 0; }
+
+/* ================= touch layout (html.touch-ui: an iPad, or View ▸ Touch layout) ================= */
+html:not(.touch-ui) .touch-only { display: none !important; }
+body.panel-hidden .workspace { grid-template-columns: 52px 1fr 0; }
+body.panel-hidden .sidepanel { display: none; }
+/* the web app from the home screen: full screen under the status bar, clear of the rounded corners */
+#app { height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+
+.touch-ui body { -webkit-tap-highlight-color: transparent; touch-action: manipulation; -webkit-text-size-adjust: 100%; }
+.touch-ui .viewport, .touch-ui .wf-editor, .touch-ui .toolrail, .touch-ui .topbar { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.touch-ui #app { grid-template-rows: 56px 1fr 30px; }
+.touch-ui .menu-btn { min-height: 44px; padding: 8px 12px; font-size: 14px; }
+.touch-ui .menu-pop { min-width: 280px; }
+.touch-ui .menu-pop button { min-height: 44px; padding: 10px 12px; font-size: 15px; }
+.touch-ui .menu-pop.wide { min-width: min(620px, 92vw); max-height: calc(100dvh - 90px); overflow-y: auto; }
+.touch-ui .icon-btn { width: 44px; height: 44px; border-radius: 10px; }
+.touch-ui .icon-btn svg { width: 21px; height: 21px; }
+.touch-ui .workspace { grid-template-columns: 64px 1fr 380px; }
+.touch-ui body.panel-hidden .workspace { grid-template-columns: 64px 1fr 0; }
+.touch-ui .toolrail { gap: 6px; }
+.touch-ui .tool { width: 50px; height: 50px; border-radius: 12px; }
+.touch-ui .tool svg { width: 24px; height: 24px; }
+.touch-ui .tool::after { display: none; } /* hover tips stick after a tap on a touch screen */
+.touch-ui .element-bar { gap: 4px; padding: 6px; }
+.touch-ui .element-bar button { width: 44px; height: 42px; font-size: 15px; }
+.touch-ui .view-buttons button { min-width: 40px; height: 40px; font-size: 13px; }
+.touch-ui .tab { padding: 13px 0 12px; font-size: 14px; }
+.touch-ui .tab-body { padding: 12px; -webkit-overflow-scrolling: touch; }
+.touch-ui input, .touch-ui select, .touch-ui textarea { font-size: 16px; } /* below 16px Safari zooms the page on focus */
+.touch-ui input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), .touch-ui select { min-height: 40px; }
+.touch-ui input[type="checkbox"], .touch-ui input[type="radio"] { width: 22px; height: 22px; }
+.touch-ui input[type="range"] { height: 34px; }
+.touch-ui .btn { min-height: 42px; padding: 8px 14px; font-size: 14px; }
+.touch-ui .btn.small { min-height: 36px; padding: 6px 11px; font-size: 13px; }
+.touch-ui .chip-btn { min-height: 32px; padding: 5px 11px; font-size: 13px; }
+.touch-ui .seg button { min-height: 38px; font-size: 14px; }
+.touch-ui .form-row { grid-template-columns: 136px 1fr; margin: 11px 0; font-size: 14px; }
+.touch-ui .popup { min-width: 260px; }
+.touch-ui .popup .item { min-height: 44px; font-size: 15px; }
+.touch-ui .popup .mini-els button { min-width: 40px; min-height: 40px; font-size: 14px; }
+.touch-ui .ptable { grid-template-rows: repeat(7, 24px) 8px repeat(2, 24px); gap: 2px; }
+.touch-ui .pt-cell { font-size: 10px; }
+.touch-ui .pt-cell:hover { transform: none; box-shadow: none; }
+.touch-ui .traj-bar { padding: 8px 14px 8px 8px; }
+.touch-ui .traj-bar button { min-width: 44px; min-height: 44px; }
+.touch-ui .mode-hint { font-size: 13px; padding: 9px 16px; width: max-content; max-width: min(560px, calc(100% - 150px)); white-space: normal; text-align: center; }
+/* workflow canvas: ports keep their look but take a finger-sized touch */
+.touch-ui .port { position: relative; width: 14px; height: 14px; }
+.touch-ui .port::before { content: ""; position: absolute; inset: -13px; border-radius: 50%; }
+.touch-ui .wf-node .wf-p { height: 26px; }
+.touch-ui .wf-node .wf-nh { padding: 11px 10px 10px; }
+.touch-ui .wf-toolbar .btn, .touch-ui .wf-zoom button { min-height: 40px; min-width: 40px; }
+.touch-ui .wf-menu { min-width: 300px; }
+.touch-ui .wf-menu button { min-height: 48px; padding: 9px 10px; font-size: 14.5px; }
+.touch-ui .wf-menu button small { font-size: 12px; }
+
+/* an iPad upright, or the split screen: a narrower panel, icons for the modes */
+@media (max-width: 1240px) {
+  .touch-ui .brand span, .touch-ui .doc-title .doc-formula { display: none; }
+  .touch-ui .menus { margin-left: 0; }
+  .touch-ui .mode-btn, .touch-ui .menu-btn.accent { font-size: 0; gap: 0; padding: 8px 11px; }
+  .touch-ui .mode-btn svg, .touch-ui .menu-btn.accent svg { width: 20px; height: 20px; }
+}
+@media (max-width: 1100px) {
+  .touch-ui .workspace { grid-template-columns: 60px 1fr 340px; }
+  .touch-ui .form-row { grid-template-columns: 116px 1fr; }
+}
+@media (max-width: 860px) {
+  .touch-ui .doc-title { display: none; }
+  .touch-ui .workspace { grid-template-columns: 60px 1fr 316px; }
+  .touch-ui .topbar { gap: 6px; padding: 0 8px; }
+}
