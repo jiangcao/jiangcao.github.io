@@ -20,6 +20,7 @@ import math
 import time
 
 import numpy as np
+import scipy.sparse as sp
 from scipy.special import expit
 
 from .constants import CM3, HB2M, KB, Q_EPS0
@@ -30,6 +31,7 @@ from .kp.table import CONST, KPTable
 from .mesh import from_app, grid_mesh
 from .poisson import PoissonSolver, stiffness
 from .quantum import QuantumRegion
+from .symmetry import node_maps, orbits
 
 BUILTIN = {  # category and props of the app's built-in materials (web/js/materials.js)
     **{k: ("semiconductor", {"epsr": v["epsr"], "Eg": v["Eg"], "chi": v["chi"]}) for k, v in BAND.items()},
@@ -61,6 +63,7 @@ DEFAULTS = dict(
     tol=2e-5,                  # potential convergence (V): largest update of the last iteration
     max_iter=40,
     maps=True,
+    symmetry=True,             # use mirror / rotation symmetry of the cut to split the equations
 )
 
 
@@ -100,6 +103,7 @@ _SETTINGS = {
     "tol": lambda v: _finite(v, 1e-7, 0.1, "tol"),
     "max_iter": lambda v: int(_finite(v, 1, 200, "max_iter")),
     "maps": lambda v: _enum(v, (True, False), "maps"),
+    "symmetry": lambda v: _enum(v, (True, False), "symmetry"),
     "kp_tables": lambda v: _opt(v, _kp_tables),
 }
 
@@ -435,8 +439,15 @@ class Device:
                                         gate=part["name"] not in volts, fixed_v=volts.get(part["name"])))
             fixed |= nodes
         self.fixed = fixed
-        self.poisson = PoissonSolver(stiffness(M, eps[tm]), fixed)
 
+        # ---------------- symmetry: mirror / rotation images of every node, if the cut has them
+        self.sym_ops = {}
+        if s["symmetry"]:
+            maps = node_maps(M, (M.tri_mat, M.tri_doping))
+            # electrodes must map onto electrodes at the same voltage
+            probe = [self._fixed_full(Vg) for Vg in (0.0, 1.0)]
+            self.sym_ops = {op: perm for op, perm in maps.items()
+                            if all(np.array_equal(fixed[perm], fixed) and np.allclose(v[perm], v) for v in probe)}
         # vertex properties of the semiconductor (control-area averages over semiconductor triangles)
         vs = M.node_sum(semi.astype(float))                 # semiconductor area per vertex (nm^2)
         self.vsemi = vs
@@ -518,7 +529,7 @@ class Device:
             nval = len(first)
             valley_tables = [[per_mat[i][v] for i in order] for v in range(nval)]
             side = 1 if carrier == "electron" else -1
-            reg = QuantumRegion(carrier, valley_tables, tri_table, M, side)
+            reg = QuantumRegion(carrier, valley_tables, tri_table, M, side, split=False)
             # band edge of each valley (absolute, flat band): min conduction / max valence diagonal
             edges = []
             for v in range(nval):
@@ -537,32 +548,52 @@ class Device:
             reg.model = model_name
             self.regions[carrier] = reg
         self.carriers = carriers
+        # the potential keeps only what every carrier's set of valleys keeps (silicon's anisotropic
+        # valleys reduce a round wire's C40 to C4); then Poisson on node orbits, valleys in blocks
+        for reg in self.regions.values():
+            self.sym_ops = reg.invariant_ops(self.sym_ops)
+        rep_of, reps, size = orbits(list(self.sym_ops.values()), M.n) if self.sym_ops else (np.arange(M.n), np.arange(M.n), None)
+        self.rep_of, self.reps = rep_of, reps
+        S = sp.csr_matrix((np.ones(M.n), (np.arange(M.n), rep_of)), shape=(M.n, reps.size))
+        # Poisson on node orbits (Galerkin with orbit-constant functions): the potential is symmetric
+        self.poisson = PoissonSolver((S.T @ stiffness(M, eps[tm]) @ S).tocsr(), fixed[reps])
+        for reg in self.regions.values():
+            reg.split(self.sym_ops or None)
         for c, reg in self.regions.items():
-            if reg.size > MAX_UNKNOWNS:
-                raise ModelError(f"the {c} problem would have {reg.size:,} unknowns (limit {MAX_UNKNOWNS:,}); "
+            if reg.full_size > MAX_UNKNOWNS:
+                raise ModelError(f"the {c} problem would have {reg.full_size:,} unknowns (limit {MAX_UNKNOWNS:,}); "
                                  "use a coarser mesh in the semiconductor")
         nst = s["states"]
-        self.nev = {c: int(nst or (8 if self.regions[c].valleys[0]["D"].nb == 1 else 16)) for c in carriers}
+        self.nev = {c: int(nst or (8 if self.regions[c].valleys[0]["nb_full"] == 1 else 16)) for c in carriers}
         self.phi = None
         self.solved = []          # the last (V_g, phi) solutions, for extrapolating a sweep
 
     # ------------------------------------------------------------ pieces of the loop
 
-    def _fixed_values(self, Vg):
+    def _fixed_full(self, Vg):
         vals = np.zeros(self.mesh.n)
         for e in self.electrodes:
             V = Vg if e["gate"] else float(e["fixed_v"])
             vals[e["nodes"]] = V - e["wf"]
-        return vals[self.poisson.fix]
+        return vals
+
+    def _fixed_values(self, Vg):
+        return self._fixed_full(Vg)[self.reps][self.poisson.fix]
+
+    def _fold(self, a):
+        """An extensive node quantity (per control volume) summed over each node orbit."""
+        return np.bincount(self.rep_of, weights=a, minlength=self.reps.size)
 
     def _semiclassical_charge(self):
         free = self.poisson.free
-        sel = self.vsemi[free] > 0
+        vs = self._fold(self.vsemi)
+        sel = vs[free] > 0
         idx = free[sel]
-        chi, Eg = self.chi[idx], self.Eg[idx]
-        vol = self.vsemi[idx]
-        Nc, Nv = self.Nc[idx], self.Nv[idx]
-        dop = self.dop[free]
+        node = self.reps[idx]                     # orbit representatives: intensive quantities
+        chi, Eg = self.chi[node], self.Eg[node]
+        vol = vs[idx]
+        Nc, Nv = self.Nc[node], self.Nv[node]
+        dop = self._fold(self.dop)[free]
         kT = self.kT
         use_n = "electron" in self.carriers
         use_p = "hole" in self.carriers
@@ -599,8 +630,8 @@ class Device:
         Either way the charge equals the quantum charge at phi = phi_s, so the fixed point is
         the same."""
         free = self.poisson.free
-        dop = self.dop[free]
-        ps = phi_s[free]
+        dop = self._fold(self.dop)[free]
+        ps = phi_s[self.reps][free]
         kT = self.kT
         models = []
         for c, nfull in (("electron", nq), ("hole", pq)):
@@ -608,14 +639,18 @@ class Device:
                 continue
             side = 1.0 if c == "electron" else -1.0
             ld = (bands or {}).get(c, {}).get("ldos")
-            n0 = nfull[free]
+            n0 = self._fold(nfull)[free]
             if ld is None:
                 models.append((side, n0, None, None))
                 continue
             reg = self.regions[c]
-            pos = np.searchsorted(free, reg.nodes)                  # region nodes among the free nodes
-            ok = (pos < free.size) & (free[np.minimum(pos, free.size - 1)] == reg.nodes)
-            models.append((side, n0, pos[ok], dict(L=ld["L"][ok], x=ld["x"], tail=ld["tail"][ok], xt=ld["x_tail"])))
+            orb = self.rep_of[reg.nodes]                            # orbit of each region node
+            pos = np.searchsorted(free, orb)                        # ... among the free orbits
+            ok = (pos < free.size) & (free[np.minimum(pos, free.size - 1)] == orb)
+            # the members of an orbit see the same level shift: add up their densities of states
+            up, inv = np.unique(pos[ok], return_inverse=True)
+            F = sp.csr_matrix((np.ones(inv.size), (inv, np.arange(inv.size))), shape=(up.size, inv.size))
+            models.append((side, n0, up, dict(L=F @ ld["L"][ok], x=ld["x"], tail=F @ ld["tail"][ok], xt=ld["x_tail"])))
 
         def charge(phi):
             raw = (phi - ps) / kT
@@ -636,7 +671,7 @@ class Device:
                 dn = (ld["L"] * (f1 - f0)).sum(1) + ld["tail"] * (np.logaddexp(0, t1) - np.logaddexp(0, ld["xt"]))
                 dd = (ld["L"] * f1 * (1 - f1)).sum(1) + ld["tail"] * expit(t1)
                 Q += sign * n0
-                Q[pos] += sign * dn
+                Q[pos] += sign * dn                                 # one entry per orbit
                 dQ[pos] += sign * side * dd / kT
             return Q, dQ
         return charge
@@ -663,13 +698,14 @@ class Device:
             # start from the flat-band potential, then semiclassical
             on = self.vsemi > 0
             phi = np.full(self.mesh.n, -float(np.mean(self.chi[on] + self.Eg[on] / 2)))
-            phi, it, dx = self.poisson.solve(phi, fixed_vals, self._semiclassical_charge())
+            phi, it, dx = self.poisson.solve(phi[self.reps], fixed_vals, self._semiclassical_charge())
+            phi = phi[self.rep_of]
             say(f"semiclassical start: {it} Newton steps", stage="start")
         elif len(self.solved) >= 2 and self.solved[-1][0] != self.solved[-2][0]:
             # a sweep: extrapolate linearly from the last two bias points (fewer iterations)
             (v1, p1), (v2, p2) = self.solved[-2:]
             phi = p2 + (p2 - p1) * ((Vg - v2) / (v2 - v1))
-            phi[self.poisson.fix] = fixed_vals
+            phi[self.fixed] = self._fixed_full(Vg)[self.fixed]
         else:
             phi = self.phi.copy()
         history = []
@@ -678,7 +714,8 @@ class Device:
             dens, bands = self._quantum(phi)
             nq = dens.get("electron", np.zeros_like(phi))
             pq = dens.get("hole", np.zeros_like(phi))
-            new, it, _ = self.poisson.solve(phi, fixed_vals, self._quantum_charge(phi, nq, pq, bands))
+            new, it, _ = self.poisson.solve(phi[self.reps], fixed_vals, self._quantum_charge(phi, nq, pq, bands))
+            new = new[self.rep_of]
             dphi = float(np.abs(new - phi).max())
             history.append(dphi)
             refac = sum(v["refactored"] for b in bands.values() for v in b["valleys"])
@@ -735,7 +772,14 @@ class Device:
             mesh=M.to_dict(), x=M.x0, materials=M.materials, parts=[p["name"] for p in M.parts],
             vertices=M.n, triangles=M.m,
             electrodes=[e["name"] for e in self.electrodes],
-            unknowns={c: r.size for c, r in self.regions.items()},
+            unknowns={c: r.full_size for c, r in self.regions.items()},
+            symmetry=dict(
+                ops=sorted(self.sym_ops),
+                poisson=[int(M.n), int(self.reps.size)],
+                blocks={c: [None if q is None else dict(valley=v["name"], ops=q[0], blocks=[[b, int(n)] for b, n in q[1]],
+                                                       full=int(v["D"].size))
+                            for v, q in zip(r.export_valleys, r.symmetry)] for c, r in self.regions.items()},
+            ),
             models={c: [v["name"] for v in r.valleys] for c, r in self.regions.items()},
             edited_kp={c: sorted(set(m)) for c, m in self.edited.items()},
             temperature=self.settings["temperature"], kT=self.kT,
@@ -755,7 +799,8 @@ def simulate(model, materials=None, progress=None, mesh=None, keep=None, **setti
     say = progress or (lambda msg, **kw: None)
     M = dev.mesh
     say(f"{'mesh' if M.source == 'app' else 'grid'} of the cut at x = {M.x0:g} nm: {M.n:,} vertices, {M.m:,} triangles; "
-        + ", ".join(f"{c}: {r.size:,} unknowns" for c, r in dev.regions.items()), stage="setup")
+        + ", ".join(f"{c}: {r.full_size:,} unknowns" + (f" in symmetry blocks of up to {r.size:,}" if r.size < r.full_size / len(r.export_valleys) else "")
+                    for c, r in dev.regions.items()), stage="setup")
     points = []
     phis = []
     for i, Vg in enumerate(sweep):

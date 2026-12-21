@@ -9,7 +9,7 @@ const PYODIDE = 'https://cdn.jsdelivr.net/pyodide/v0.29.5/full/';
 // Keep in step with solver/nanosolve (tests/test_api.py checks the list).
 export const NANOSOLVE_FILES = [
   '__init__.py', 'constants.py', 'eigen.py', 'export.py', 'fermi.py', 'geometry.py', 'mesh.py',
-  'poisson.py', 'quantum.py', 'scsp.py', 'xp.py',
+  'poisson.py', 'quantum.py', 'scsp.py', 'symmetry.py', 'xp.py',
   'kp/__init__.py', 'kp/discretize.py', 'kp/models.py', 'kp/params.py', 'kp/table.py',
 ];
 

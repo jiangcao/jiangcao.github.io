@@ -3,6 +3,7 @@
 All lengths in nanometres. Axes: x = transport direction (source -> drain),
 y = width, z = vertical.
 """
+import math
 
 
 def _n(conc):
@@ -47,6 +48,19 @@ def _frame(name, c, wi, hi, t, tt, L, material, rci=0, rco=0):
     cx, cy, cz = c
     return _part(name, "frame", {"cx": cx, "cy": cy, "cz": cz, "wi": wi, "hi": hi, "t": t,
                                  "tt": tt, "L": L, "rci": rci, "rco": rco, "axis": "x"}, material)
+
+
+def _profile(name, c, L, outer, holes, material, doping=None):
+    cx, cy, cz = c
+    return _part(name, "profile", {"cx": cx, "cy": cy, "cz": cz, "L": L, "axis": "x",
+                                   "outer": outer, "holes": holes}, material, doping)
+
+
+def _hexagon(R):
+    """Regular hexagon with corner radius R (corners on the y axis, flat top and bottom), to 1e-4 nm
+    as saved."""
+    return [[round(R * math.cos(k * math.pi / 3), 4) + 0.0, round(R * math.sin(k * math.pi / 3), 4) + 0.0]
+            for k in range(6)]
 
 
 def _planar(_):
@@ -94,6 +108,41 @@ def _gaa(_):
     ]
 
 
+def _dg(_):
+    return [
+        _block("Source", (-25, 0, 0), (30, 20, 5), "Si", _n(1e20)),
+        _block("Channel", (0, 0, 0), (20, 20, 5), "Si", _p(1e15)),
+        _block("Drain", (25, 0, 0), (30, 20, 5), "Si", _n(1e20)),
+        _block("Top gate oxide", (0, 0, 3.25), (20, 20, 1.5), "HfO2"),
+        _block("Bottom gate oxide", (0, 0, -3.25), (20, 20, 1.5), "HfO2"),
+        _block("Top gate", (0, 0, 8), (20, 20, 8), "TiN"),
+        _block("Bottom gate", (0, 0, -8), (20, 20, 8), "TiN"),
+        _block("Top spacer (source)", (-13, 0, 7.25), (6, 20, 9.5), "Si3N4"),
+        _block("Top spacer (drain)", (13, 0, 7.25), (6, 20, 9.5), "Si3N4"),
+        _block("Bottom spacer (source)", (-13, 0, -7.25), (6, 20, 9.5), "Si3N4"),
+        _block("Bottom spacer (drain)", (13, 0, -7.25), (6, 20, 9.5), "Si3N4"),
+        _block("Source contact", (-43, 0, 0), (6, 20, 9), "W"),
+        _block("Drain contact", (43, 0, 0), (6, 20, 9), "W"),
+    ]
+
+
+def _hex(_):
+    Rc, tox, tg = 6, 1.5, 4                   # core corner radius, oxide and gate thickness
+    c30 = math.cos(math.pi / 6)
+    Ro, Rg = Rc + tox / c30, Rc + (tox + tg) / c30   # even walls: corner radius grows by t / cos 30
+    return [
+        _profile("Source", (-25, 0, 0), 30, _hexagon(Rc), [], "GaAs", _n(5e19)),
+        _profile("Channel", (0, 0, 0), 20, _hexagon(Rc), [], "GaAs", _p(1e15)),
+        _profile("Drain", (25, 0, 0), 30, _hexagon(Rc), [], "GaAs", _n(5e19)),
+        _profile("Gate oxide", (0, 0, 0), 20, _hexagon(Ro), [_hexagon(Rc)], "Al2O3"),
+        _profile("Gate", (0, 0, 0), 20, _hexagon(Rg), [_hexagon(Ro)], "TiN"),
+        _profile("Spacer (source)", (-13, 0, 0), 6, _hexagon(Rg), [_hexagon(Rc)], "Si3N4"),
+        _profile("Spacer (drain)", (13, 0, 0), 6, _hexagon(Rg), [_hexagon(Rc)], "Si3N4"),
+        _block("Source contact", (-43, 0, 0), (6, 2 * Rg, 2 * Rg), "W"),
+        _block("Drain contact", (43, 0, 0), (6, 2 * Rg, 2 * Rg), "W"),
+    ]
+
+
 def _sheet(o):
     """Stacked nanosheets, each wrapped in its own oxide, gate and spacer sleeves."""
     sheets, rc = o["sheets"], o["rc"]
@@ -130,6 +179,8 @@ TEMPLATES = {
     "planar": {"label": "Planar MOSFET", "file": "PlanarMOSFET", "options": [], "build": _planar},
     "finfet": {"label": "FinFET", "file": "FinFET", "options": [], "build": _finfet},
     "gaa": {"label": "Gate-all-around nanowire", "file": "NanowireFET", "options": [], "build": _gaa},
+    "dg": {"label": "Double-gate FET", "file": "DoubleGateFET", "options": [], "build": _dg},
+    "hex": {"label": "Hexagonal nanowire", "file": "HexNanowireFET", "options": [], "build": _hex},
     "sheet": {
         "label": "Nanosheet FET", "file": "NanosheetFET",
         # (key in the model file, keyword in Python, min, max, default)
@@ -143,6 +194,8 @@ TEMPLATE_ALIASES = {
     "planar": "planar", "mosfet": "planar", "planar_mosfet": "planar",
     "finfet": "finfet",
     "gaa": "gaa", "nanowire": "gaa", "nanowire_gaa": "gaa",
+    "dg": "dg", "double_gate": "dg", "doublegate": "dg",
+    "hex": "hex", "hexagonal": "hex", "hex_nanowire": "hex", "hexagonal_nanowire": "hex",
     "sheet": "sheet", "nanosheet": "sheet", "nanosheet_gaa": "sheet",
 }
 

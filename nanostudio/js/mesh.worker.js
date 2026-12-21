@@ -32,7 +32,8 @@ self.onmessage = (e) => {
       // Triangle mesh of the cross-section x = x0, for the Schrödinger–Poisson solver.
       const { model, x0, opts } = e.data;
       const semi = new Set(opts.semiParts || []);
-      const m = meshCut(model, x0, { ...opts, isSemi: (part) => semi.has(part.id) });
+      const cond = new Set(opts.condParts || []);
+      const m = meshCut(model, x0, { ...opts, isSemi: (part) => semi.has(part.id), isCond: (part) => cond.has(part.id) });
       self.postMessage({ id, type: 'cut', mesh: m });
     } else if (type === 'mesh') {
       // Phase 2: sweep, quality and face neighbours.

@@ -14,6 +14,11 @@ const wrap = (name, [cx, cy, cz], wi, hi, t, L, material) =>
   ({ name, type: 'wrap', params: { cx, cy, cz, wi, hi, t, tt: t, L, axis: 'x' }, material, doping: null, visible: true });
 const frame = (name, [cx, cy, cz], wi, hi, t, tt, L, material, rci = 0, rco = 0) =>
   ({ name, type: 'frame', params: { cx, cy, cz, wi, hi, t, tt, L, rci, rco, axis: 'x' }, material, doping: null, visible: true });
+const profile = (name, [cx, cy, cz], L, outer, holes, material, doping = null) =>
+  ({ name, type: 'profile', params: { cx, cy, cz, L, axis: 'x', outer, holes }, material, doping, visible: true });
+/** Regular hexagon with corner radius R (corners on the y axis, flat top and bottom), to 1e-4 nm as saved. */
+const hexagon = (R) => [0, 1, 2, 3, 4, 5].map((k) => [R * Math.cos((k * Math.PI) / 3), R * Math.sin((k * Math.PI) / 3)]
+  .map((v) => Math.round(v * 1e4) / 1e4 + 0));
 
 /**
  * Stacked nanosheets: each sheet has its own oxide and gate sleeve; stacked gate sleeves form one gate.
@@ -101,6 +106,47 @@ export const TEMPLATES = {
       block('Source contact', [-43, 0, 0], [6, 24, 24], 'W'),
       block('Drain contact', [43, 0, 0], [6, 24, 24], 'W'),
     ],
+  },
+  dg: {
+    label: 'Double-gate FET',
+    file: 'DoubleGateFET',
+    description: 'A free-standing 5 nm silicon film with a gate above and a gate below it. Two gates control the channel from both sides, and the cross-section is mirror symmetric in both directions.',
+    build: () => [
+      block('Source', [-25, 0, 0], [30, 20, 5], 'Si', N(1e20)),
+      block('Channel', [0, 0, 0], [20, 20, 5], 'Si', P(1e15)),
+      block('Drain', [25, 0, 0], [30, 20, 5], 'Si', N(1e20)),
+      block('Top gate oxide', [0, 0, 3.25], [20, 20, 1.5], 'HfO2'),
+      block('Bottom gate oxide', [0, 0, -3.25], [20, 20, 1.5], 'HfO2'),
+      block('Top gate', [0, 0, 8], [20, 20, 8], 'TiN'),
+      block('Bottom gate', [0, 0, -8], [20, 20, 8], 'TiN'),
+      block('Top spacer (source)', [-13, 0, 7.25], [6, 20, 9.5], 'Si3N4'),
+      block('Top spacer (drain)', [13, 0, 7.25], [6, 20, 9.5], 'Si3N4'),
+      block('Bottom spacer (source)', [-13, 0, -7.25], [6, 20, 9.5], 'Si3N4'),
+      block('Bottom spacer (drain)', [13, 0, -7.25], [6, 20, 9.5], 'Si3N4'),
+      block('Source contact', [-43, 0, 0], [6, 20, 9], 'W'),
+      block('Drain contact', [43, 0, 0], [6, 20, 9], 'W'),
+    ],
+  },
+  hex: {
+    label: 'Hexagonal nanowire',
+    file: 'HexNanowireFET',
+    description: 'A GaAs nanowire with the hexagonal cross-section of wires grown bottom-up, inside a hexagonal oxide and gate. Its cut looks the same after turning by 60°, so the solver splits it into angular-momentum blocks.',
+    build: () => {
+      const Rc = 6, tox = 1.5, tg = 4;                 // core corner radius, oxide and gate thickness
+      const c30 = Math.cos(Math.PI / 6);
+      const Ro = Rc + tox / c30, Rg = Ro + tg / c30;     // even walls: corner radius grows by t / cos 30°
+      return [
+        profile('Source', [-25, 0, 0], 30, hexagon(Rc), [], 'GaAs', N(5e19)),
+        profile('Channel', [0, 0, 0], 20, hexagon(Rc), [], 'GaAs', P(1e15)),
+        profile('Drain', [25, 0, 0], 30, hexagon(Rc), [], 'GaAs', N(5e19)),
+        profile('Gate oxide', [0, 0, 0], 20, hexagon(Ro), [hexagon(Rc)], 'Al2O3'),
+        profile('Gate', [0, 0, 0], 20, hexagon(Rg), [hexagon(Ro)], 'TiN'),
+        profile('Spacer (source)', [-13, 0, 0], 6, hexagon(Rg), [hexagon(Rc)], 'Si3N4'),
+        profile('Spacer (drain)', [13, 0, 0], 6, hexagon(Rg), [hexagon(Rc)], 'Si3N4'),
+        block('Source contact', [-43, 0, 0], [6, 2 * Rg, 2 * Rg], 'W'),
+        block('Drain contact', [43, 0, 0], [6, 2 * Rg, 2 * Rg], 'W'),
+      ];
+    },
   },
   sheet: {
     label: 'Nanosheet FET',

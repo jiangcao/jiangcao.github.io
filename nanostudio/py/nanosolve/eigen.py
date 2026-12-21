@@ -12,6 +12,8 @@ import scipy.linalg as la
 import scipy.sparse as sp
 import scipy.sparse.linalg as sla
 
+_DENSE = 160   # problems up to this size (symmetry blocks of a round wire) use dense LAPACK
+
 
 def nested_dissection(coords, graph, leaf=64):
     """Fill-reducing order of mesh vertices: nested dissection by recursive coordinate bisection.
@@ -75,6 +77,19 @@ class ShiftInvert:
         return Y
 
 
+class _LazyFactor:
+    """A ShiftInvert made on first use (dense solves of small blocks rarely need one)."""
+
+    def __init__(self, *args):
+        self.args = args
+        self.f = None
+
+    def solve(self, X):
+        if self.f is None:
+            self.f = ShiftInvert(*self.args)
+        return self.f.solve(X)
+
+
 def eig_near(H, sigma, k, node_order, nb, previous=None, max_iter=25, res_tol=2e-5):
     """k eigenpairs of the Hermitian H closest to sigma.
 
@@ -87,9 +102,14 @@ def eig_near(H, sigma, k, node_order, nb, previous=None, max_iter=25, res_tol=2e
     Davidson remains as the fallback. Returns (E, V, state): E sorted by distance from sigma, and state for next time.
     """
     n = H.shape[0]
-    k = min(k, n - 2)
     if np.iscomplexobj(H.data) and not np.any(H.data.imag):
         H = H.real
+    if n <= _DENSE:
+        E, X = la.eigh(H.toarray())
+        order = np.argsort(np.abs(E - sigma))[:max(1, min(k, n))]
+        E, X = E[order], X[:, order]
+        return E, X, {"fact": _LazyFactor(H, sigma, node_order, nb), "X": X, "E": E, "refactored": True, "iters": 0}
+    k = min(k, n - 2)
     fact = ShiftInvert(H, sigma, node_order, nb)
     dtype = np.result_type(H.dtype, float if fact.real else complex)
     v0 = None

@@ -525,11 +525,11 @@ class Model:
     # construction ----------------------------------------------------------
     @classmethod
     def from_template(cls, template, **options):
-        """Start from a built-in device: 'planar', 'finfet', 'gaa' (nanowire) or 'sheet' (nanosheet;
-        options sheets=1..6, corner_radius=0..3)."""
+        """Start from a built-in device: 'planar', 'finfet', 'dg' (double gate), 'gaa' (nanowire),
+        'hex' (hexagonal nanowire) or 'sheet' (nanosheet; options sheets=1..6, corner_radius=0..3)."""
         key = TEMPLATE_ALIASES.get(str(template).lower())
         if key is None:
-            raise ValueError(f"Unknown template {template!r}; choose planar, finfet, gaa or sheet")
+            raise ValueError(f"Unknown template {template!r}; choose planar, finfet, dg, gaa, hex or sheet")
         t = TEMPLATES[key]
         opts = template_options(key, options)
         m = cls(t["file"])

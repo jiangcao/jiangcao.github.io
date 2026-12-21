@@ -14,6 +14,20 @@
 //  4. Interior points on a size-adapted quadtree, constrained Delaunay triangulation of the
 //     whole cut, relaxation that keeps points off the interfaces, then every triangle is
 //     labelled with the part that contains it (later parts win, as in the 3-D view).
+//  5. Reduction (when symmetry is on):
+//     - screening: whatever lies outside a closed metal (a gate all around) holds no charge
+//       and cannot affect the inside, whose metal is held at a fixed potential: it is left
+//       out (the buried oxide under a gate-all-around wire, the empty corners of the box);
+//     - mirrors: when the cut is mirror symmetric about the centre lines of its box (outlines,
+//       materials and doping), only the half or quarter on the positive side is meshed and
+//       then reflected;
+//     - rotation: when it is also symmetric under rotation by 2π/n (n = 3 … 12: a square
+//       wire n = 4, a hexagon 6), one wedge of angle π/n between two mirror lines is meshed,
+//       reflected into a sector and turned n times. A round cut is meshed as n thin wedges:
+//       for isotropic bands (opts.radial) one element wide, so that each angular momentum is
+//       a radial cut of the cylinder; otherwise a moderate n, a multiple of 4.
+//     The mesh is then exactly symmetric node for node. The solver uses that to split its
+//     equations into much smaller independent blocks.
 // No DOM / Three.js: runs in a Web Worker as well as on the page.
 import Delaunator from 'https://cdn.jsdelivr.net/npm/delaunator@5.1.0/+esm';
 import Constrainautor from 'https://cdn.jsdelivr.net/npm/@kninnug/constrainautor@4.1.0/+esm';
@@ -288,12 +302,15 @@ function arrangement(pieces, tol) {
 /**
  * Conforming triangle mesh of the cut x = x0.
  * opts: { h, cf, growth, relax } (Mesh 1 settings), hq: largest element in semiconductors,
- * isSemi(part): true for semiconductor parts, layers: elements across thin layers (default 3).
+ * isSemi(part) / isCond(part): true for semiconductor / metal parts, layers: elements across thin
+ * layers (default 3), symmetry: reduce the mesh by screening and symmetry (default true),
+ * radial: bands isotropic in the cut, so a round cut may use thin radial wedges.
  * Returns { x0, pts (y, z flat), tris, part (index into parts per triangle, -1: empty space),
  * parts, box, nv, nt, qmin, qavg }.
  */
 export function meshCut(model, x0, opts) {
-  const { h, cf = 0.4, growth = 1.5, relax = 8, hq = 0.4, isSemi = () => false, layers = 3 } = opts;
+  const { h, cf = 0.4, growth = 1.5, relax = 8, hq = 0.4, isSemi = () => false, isCond = () => false, layers = 3,
+    symmetry = true, radial = false } = opts;
   const G = Math.max(1.01, growth);
   const g = G - 1;
   const parts = [];
@@ -316,7 +333,6 @@ export function meshCut(model, x0, opts) {
   raw.push(...polyPieces([[minY, minZ], [maxY, minZ], [maxY, maxZ], [minY, maxZ]]));
   const scale = Math.hypot(maxY - minY, maxZ - minZ);
   const tol = 1e-7 * scale;
-  const pieces = arrangement(raw, tol);
 
   // which part (index) is at a point: later parts win, as drawn in the 3-D view
   const cutBoxes = cuts.map((c) => {
@@ -335,6 +351,81 @@ export function meshCut(model, x0, opts) {
     }
     return -1;
   };
+
+  // the domain: the box, or (screening) only what a closed metal does not shut off
+  const box0 = [minY, maxY, minZ, maxZ];
+  const inBox = (y, z) => y > box0[0] && y < box0[1] && z > box0[2] && z < box0[3];
+  const screen = symmetry ? screenedDomain(partAt, parts, box0, isSemi, isCond) : null;
+  const inDom = screen ? screen.inDomain : inBox;
+  let outline = arrangement(raw, tol);
+  if (screen) {
+    outline = outline.filter((pc) => bordersDomain(pc, inDom, 1e-3 * scale));
+    [minY, maxY, minZ, maxZ] = [Infinity, -Infinity, Infinity, -Infinity];
+    for (const pc of outline) {
+      const [a, b, cc, d] = bboxOf(pc, 0);
+      minY = Math.min(minY, a); minZ = Math.min(minZ, b); maxY = Math.max(maxY, cc); maxZ = Math.max(maxZ, d);
+    }
+  }
+  const yc = (minY + maxY) / 2, zc = (minZ + maxZ) / 2;
+
+  // symmetry of what is left: mirrors about the centre lines, rotation about the centre
+  const labelAt = (y, z) => {
+    if (!inDom(y, z)) return 'outside';
+    const k = partAt(y, z);
+    return physicsLabel(k >= 0 ? parts[k] : null);
+  };
+  const sym = symmetry ? detectSymmetry(outline, labelAt, [minY, maxY, minZ, maxZ], tol) : { y: false, z: false, rot: 0 };
+  let nrot = 0;                                   // rotation order used for meshing (0: none)
+  if (sym.rot && (sym.y || sym.z)) {
+    if (sym.rot === 'circle') {
+      // radius of the semiconductor (the outermost arc with semiconductor inside it)
+      let rs = 0;
+      for (const pc of outline) {
+        if (!pc.arc) continue;
+        const [cx, cy, r, a0, a1] = pc.arc;
+        const am = (a0 + a1) / 2;
+        const k = partAt(cx + (r - 1e-3 * scale) * Math.cos(am), cy + (r - 1e-3 * scale) * Math.sin(am));
+        if (k >= 0 && isSemi(parts[k])) rs = Math.max(rs, r);
+      }
+      if (!rs) rs = Math.max(maxY - minY, maxZ - minZ) / 2;
+      const per = radial ? Math.PI * rs / hq : Math.PI * rs / (3 * hq);
+      nrot = Math.min(128, 4 * Math.max(1, Math.round(per / 4)));
+    } else nrot = sym.rot;
+  }
+  const [ry, rz] = sym.center || [yc, zc];
+  // fundamental domain: a wedge of angle π/n from a mirror line, or the half / quarter
+  const a0 = sym.y ? Math.PI / 2 : 0;
+  const a1 = a0 + (nrot ? Math.PI / nrot : 0);
+  const inWedge = (y, z, eps) => {
+    const dy = y - ry, dz = z - rz;
+    if (Math.hypot(dy, dz) < 1e-9 * scale) return true;
+    let t = Math.atan2(dz, dy) - a0;
+    t -= TAU * Math.floor((t + Math.PI) / TAU);
+    return t >= -eps && t <= (a1 - a0) + eps;
+  };
+  // corners within the symmetry tolerance of a cut line are moved onto it (a hexagon saved to
+  // 1e-4 nm has its corners 5e-5 nm off the lines at 30°; left there they leave slivers)
+  const lines = nrot ? [a0, a1] : [sym.y && Math.PI / 2, sym.z && 0].filter((a) => a !== false);
+  if (lines.length) outline = outline.map((pc) => snapPiece(pc, nrot ? [ry, rz] : [yc, zc], lines, 1e3 * tol));
+  let inFund;
+  if (nrot) {
+    const L = 2 * scale;
+    outline.push(...[a0, a1].map((a) => ({ line: [ry, rz, ry + L * Math.cos(a), rz + L * Math.sin(a)] })));
+    inFund = (q) => inWedge(q[0], q[1], 1e-6);
+  } else {
+    if (sym.y) outline.push({ line: [yc, minZ, yc, maxZ] });
+    if (sym.z) outline.push({ line: [minY, zc, maxY, zc] });
+    inFund = (q) => (!sym.y || q[0] >= yc - 10 * tol) && (!sym.z || q[1] >= zc - 10 * tol);
+  }
+  const pieces = arrangement(outline, tol)
+    .filter((pc) => inFund(pieceAt(pc, 0.5)) && bordersDomain(pc, inDom, 1e-3 * scale));
+  const inRegion = nrot
+    ? (y, z) => inDom(y, z) && inWedge(y, z, 0)
+    : (y, z) => inDom(y, z) && (!sym.y || y > yc) && (!sym.z || z > zc);
+  const fullBox = [minY, maxY, minZ, maxZ];
+  if (!nrot && sym.y) minY = yc;
+  if (!nrot && sym.z) minZ = zc;
+
   // per-part caps: semiconductors hq; thin layers ~ thickness / layers (thickness ≈ 2 area / perimeter)
   const caps = parts.map((part, k) => {
     let cap = isSemi(part) ? hq : h;
@@ -418,7 +509,6 @@ export function meshCut(model, x0, opts) {
   const Bpts = [];
   for (let k = 0; k < nb; k++) Bpts.push([P[2 * k], P[2 * k + 1]]);
   const R = new Region(Bpts, [hmin], bsegs, h, g, capAt);
-  const inBox = (y, z) => y > minY && y < maxY && z > minZ && z < maxZ;
 
   // interior points on a size-adapted quadtree, kept away from every interface
   const cand = [];
@@ -429,7 +519,7 @@ export function meshCut(model, x0, opts) {
     if (2 * s > R.sizeAt(x, y) && s > hmin / 4) {
       const q = s / 2;
       stack.push([x - q, y - q, q], [x + q, y - q, q], [x - q, y + q, q], [x + q, y + q, q]);
-    } else if (inBox(x, y)) cand.push(x, y);
+    } else if (inRegion(x, y)) cand.push(x, y);
     if (cand.length > 4e6) throw new Error('The cross-section mesh would be too large; use a coarser size.');
   }
   const grid = new Map();
@@ -472,7 +562,7 @@ export function meshCut(model, x0, opts) {
       const a = T[3 * t], b = T[3 * t + 1], c = T[3 * t + 2];
       const area = (X[2 * b] - X[2 * a]) * (X[2 * c + 1] - X[2 * a + 1]) - (X[2 * c] - X[2 * a]) * (X[2 * b + 1] - X[2 * a + 1]);
       keep[t] = a < n && b < n && c < n && Math.abs(area) > tiny
-        && inBox((X[2 * a] + X[2 * b] + X[2 * c]) / 3, (X[2 * a + 1] + X[2 * b + 1] + X[2 * c + 1]) / 3) ? 1 : 0;
+        && inRegion((X[2 * a] + X[2 * b] + X[2 * c]) / 3, (X[2 * a + 1] + X[2 * b + 1] + X[2 * c + 1]) / 3) ? 1 : 0;
     }
   };
   triangulate();
@@ -521,7 +611,7 @@ export function meshCut(model, x0, opts) {
         const s = R.sizeAt(x, y);
         // stay inside the box, off the interfaces, and in the same part as before
         // (the distance field lives on a background grid of spacing R.d: allow for its error)
-        if (!inBox(x, y) || R.boundaryDist(x, y) - R.d < 0.3 * s || partAt(x, y) !== partAt(X[2 * i], X[2 * i + 1])) continue;
+        if (!inRegion(x, y) || R.boundaryDist(x, y) - R.d < 0.3 * s || partAt(x, y) !== partAt(X[2 * i], X[2 * i + 1])) continue;
         X[2 * i] = x;
         X[2 * i + 1] = y;
         if (dd / s > moved) moved = dd / s;
@@ -547,10 +637,312 @@ export function meshCut(model, x0, opts) {
     qsum += q;
     if (q < qmin) qmin = q;
   }
-  const nt = tris.length / 3;
-  return {
-    x0, pts: Array.from(X.subarray(0, 2 * n)), tris, part: label,
-    parts: parts.map((p) => p.id), box: [minY, maxY, minZ, maxZ],
-    nv: n, nt, qmin, qavg: nt ? qsum / nt : 0, iters, h, hq,
+  // assemble the whole cut from the fundamental domain: nodes on a mirror line are shared
+  let pts = Array.from(X.subarray(0, 2 * n));
+  let tr = tris;
+  let lab = label;
+  const eps = 1e-6 * scale;
+  // a copied triangle belongs to the part at its centroid (a mirror maps the top sheet onto the
+  // bottom one), unless sampling the curved outlines says otherwise: then to its original's part
+  const relabel = (k, y, z) => {
+    const q = partAt(y, z);
+    return physicsLabel(q >= 0 ? parts[q] : null) === physicsLabel(k >= 0 ? parts[k] : null) ? q : k;
   };
+  if (nrot) {
+    ({ pts, tris: tr, label: lab } = rotateSector(pts, tr, lab, [ry, rz], a0, a1, nrot, eps, relabel));
+  } else {
+    for (const [axis, c] of [[0, yc], [1, zc]]) {
+      if (!(axis === 0 ? sym.y : sym.z)) continue;
+      ({ pts, tris: tr, label: lab } = reflect(pts, tr, lab, axis, c, eps, relabel));
+    }
+  }
+  const nt = tr.length / 3;
+  const factor = nrot ? 2 * nrot : (sym.y ? 2 : 1) * (sym.z ? 2 : 1);
+  return {
+    x0, pts, tris: tr, part: lab,
+    parts: parts.map((p) => p.id), box: fullBox,
+    nv: pts.length / 2, nt, qmin, qavg: tris.length ? qsum / (tris.length / 3) : 0, iters, h, hq,
+    symmetry: {
+      y: sym.y, z: sym.z, rot: nrot, round: sym.rot === 'circle', center: nrot ? [ry, rz] : [yc, zc], factor,
+      screened: screen ? screen.dropped : [],
+    },
+  };
+}
+
+/** Material and doping of a part: what the physics sees (which part it is does not matter). */
+const physicsLabel = (p) => (p ? `${p.material}|${p.doping ? `${p.doping.type}:${p.doping.conc}` : ''}` : 'vacuum');
+
+/**
+ * Symmetry of the cut: { y, z, rot, center }. y: symmetric under y -> 2 yc - y about the centre
+ * line of the box (outlines map onto outlines, and labels match at sample points all over the
+ * box); likewise z. rot: the highest order n (3 … 12) of a rotation about the centre that maps
+ * the cut onto itself, 'circle' when every outline is an arc about one centre and the labels
+ * depend on the radius only, or 0. center: the rotation centre.
+ */
+function detectSymmetry(outline, label, [minY, maxY, minZ, maxZ], tol) {
+  const yc = (minY + maxY) / 2, zc = (minZ + maxZ) / 2;
+  const boxes = outline.map((pc) => bboxOf(pc, 1e3 * tol));
+  const onOutline = (x, y) => outline.some((pc, i) => {
+    const b = boxes[i];
+    return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && paramOf(pc, x, y, 1e3 * tol) != null;
+  });
+  const test = (map) => {
+    for (const pc of outline) {
+      for (let k = 0; k <= 8; k++) {
+        const [a, b] = map(pieceAt(pc, k / 8));
+        if (!onOutline(a, b)) return false;
+      }
+    }
+    const N = 41;
+    for (let i = 0; i < N; i++) {
+      for (let j = 0; j < N; j++) {
+        // off-grid points (irrational offsets), so they do not sit on outlines
+        const y = minY + (maxY - minY) * ((i + 0.3819) / N);
+        const z = minZ + (maxZ - minZ) * ((j + 0.6180) / N);
+        const [a, b] = map([y, z]);
+        if (label(y, z) !== label(a, b)) return false;
+      }
+    }
+    return true;
+  };
+  const out = {
+    y: maxY - minY > 0 && test(([y, z]) => [2 * yc - y, z]),
+    z: maxZ - minZ > 0 && test(([y, z]) => [y, 2 * zc - z]),
+    rot: 0,
+  };
+  // rotation centre: the arcs' common centre, else the mean of the outline's corner points
+  // (a symmetric set of points: its mean is the fixed point of the rotation)
+  const arcs = outline.filter((pc) => pc.arc);
+  let c = null;
+  if (arcs.length === outline.length && arcs.length) {
+    const [cx, cy] = arcs[0].arc;
+    if (arcs.every((pc) => Math.hypot(pc.arc[0] - cx, pc.arc[1] - cy) < 1e3 * tol)) c = [cx, cy];
+  }
+  const round = c != null;
+  if (!c) {
+    const seen = new Map();
+    for (const pc of outline) {
+      for (const t of [0, 1]) {
+        const q = pieceAt(pc, t);
+        seen.set(`${Math.round(q[0] / (1e3 * tol))},${Math.round(q[1] / (1e3 * tol))}`, q);
+      }
+    }
+    const qs = [...seen.values()];
+    c = [qs.reduce((s, q) => s + q[0], 0) / qs.length, qs.reduce((s, q) => s + q[1], 0) / qs.length];
+  }
+  const turn = (ang) => ([y, z]) => {
+    const dy = y - c[0], dz = z - c[1];
+    return [c[0] + dy * Math.cos(ang) - dz * Math.sin(ang), c[1] + dy * Math.sin(ang) + dz * Math.cos(ang)];
+  };
+  if (round && test(turn(TAU / 7.31)) && test(turn(TAU / 2.77))) out.rot = 'circle';
+  else {
+    for (const n of [12, 10, 8, 6, 5, 4, 3]) {
+      if (test(turn(TAU / n))) { out.rot = n; break; }
+    }
+  }
+  out.center = c;
+  return out;
+}
+
+/** A line piece with each end that lies within d of a line through c (at an angle in angs) moved onto it. */
+function snapPiece(pc, c, angs, d) {
+  if (!pc.line) return pc;
+  const q = pc.line.slice();
+  for (const k of [0, 2]) {
+    for (const a of angs) {
+      const ux = Math.cos(a), uz = Math.sin(a);
+      const dy = q[k] - c[0], dz = q[k + 1] - c[1];
+      const off = -uz * dy + ux * dz;
+      if (Math.abs(off) > 0 && Math.abs(off) < d) {
+        const t = ux * dy + uz * dz;
+        q[k] = c[0] + t * ux;
+        q[k + 1] = c[1] + t * uz;
+      }
+    }
+  }
+  return { line: q };
+}
+
+/** True if a piece lies in the domain or on its boundary (a point beside it is inside). */
+function bordersDomain(pc, inDom, d) {
+  const q = pieceAt(pc, 0.5);
+  let nx, ny;
+  if (pc.line) {
+    const [x0, y0, x1, y1] = pc.line;
+    const L = Math.hypot(x1 - x0, y1 - y0) || 1;
+    nx = -(y1 - y0) / L; ny = (x1 - x0) / L;
+  } else {
+    const [cx, cy, r] = pc.arc;
+    nx = (q[0] - cx) / r; ny = (q[1] - cy) / r;
+  }
+  return inDom(q[0] + d * nx, q[1] + d * ny) || inDom(q[0] - d * nx, q[1] - d * ny);
+}
+
+/**
+ * Screening: the parts of the box that a closed metal shuts off from every semiconductor (the
+ * metal is an electrode at a fixed potential, so nothing outside it acts on the inside, and
+ * nothing outside holds charge without a semiconductor). Returns null when nothing is shut
+ * off, else { inDomain(y, z), dropped: names of the parts left out }.
+ * On a raster of the box: flood the non-metal cells; keep the regions with a semiconductor
+ * and the metals that touch them.
+ */
+function screenedDomain(partAt, parts, [minY, maxY, minZ, maxZ], isSemi, isCond) {
+  const W = maxY - minY, H = maxZ - minZ;
+  const d = Math.max(W, H) / 400;
+  const nx = Math.max(2, Math.ceil(W / d)), ny = Math.max(2, Math.ceil(H / d));
+  const cls = new Int8Array(nx * ny);                    // 0 other, 1 semiconductor, 2 metal
+  const partOf = new Int32Array(nx * ny);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = partAt(minY + (i + 0.5) * W / nx, minZ + (j + 0.5) * H / ny);
+      partOf[j * nx + i] = k;
+      cls[j * nx + i] = k < 0 ? 0 : isCond(parts[k]) ? 2 : isSemi(parts[k]) ? 1 : 0;
+    }
+  }
+  const comp = new Int32Array(nx * ny).fill(-1);
+  const keep = [];
+  let nc = 0;
+  for (let s0 = 0; s0 < nx * ny; s0++) {
+    if (cls[s0] === 2 || comp[s0] >= 0) continue;
+    let semi = false;
+    const stack = [s0];
+    comp[s0] = nc;
+    while (stack.length) {
+      const c = stack.pop();
+      if (cls[c] === 1) semi = true;
+      const i = c % nx, j = (c - i) / nx;
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const ii = i + di, jj = j + dj;
+        if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue;
+        const q = jj * nx + ii;
+        if (cls[q] !== 2 && comp[q] < 0) { comp[q] = nc; stack.push(q); }
+      }
+    }
+    keep.push(semi);
+    nc++;
+  }
+  if (keep.every(Boolean)) return null;
+  const metals = new Set();
+  for (let c = 0; c < nx * ny; c++) {
+    if (cls[c] !== 2) continue;
+    const i = c % nx, j = (c - i) / nx;
+    for (let dj = -1; dj <= 1; dj++) {
+      for (let di = -1; di <= 1; di++) {
+        const ii = i + di, jj = j + dj;
+        if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue;
+        const q = jj * nx + ii;
+        if (cls[q] !== 2 && keep[comp[q]]) metals.add(partOf[c]);
+      }
+    }
+  }
+  const cellOf = (y, z) => [Math.min(nx - 1, Math.max(0, Math.floor((y - minY) / W * nx))),
+    Math.min(ny - 1, Math.max(0, Math.floor((z - minZ) / H * ny)))];
+  const inDomain = (y, z) => {
+    if (!(y > minY && y < maxY && z > minZ && z < maxZ)) return false;
+    const k = partAt(y, z);
+    if (k >= 0 && isCond(parts[k])) return metals.has(k);
+    // a point off the metals: its raster region (the nearest non-metal cell)
+    const [i, j] = cellOf(y, z);
+    for (let r = 0; r <= 4; r++) {
+      let best = -1, bd = Infinity;
+      for (let dj = -r; dj <= r; dj++) {
+        for (let di = -r; di <= r; di++) {
+          if (Math.max(Math.abs(di), Math.abs(dj)) !== r) continue;
+          const ii = i + di, jj = j + dj;
+          if (ii < 0 || jj < 0 || ii >= nx || jj >= ny || cls[jj * nx + ii] === 2) continue;
+          const dd = Math.hypot(minY + (ii + 0.5) * W / nx - y, minZ + (jj + 0.5) * H / ny - z);
+          if (dd < bd) { bd = dd; best = jj * nx + ii; }
+        }
+      }
+      if (best >= 0) return keep[comp[best]];
+    }
+    return false;
+  };
+  const dropped = [];
+  const used = new Set();
+  for (let c = 0; c < nx * ny; c++) if (partOf[c] >= 0 && (cls[c] === 2 ? metals.has(partOf[c]) : keep[comp[c]])) used.add(partOf[c]);
+  parts.forEach((p, k) => { if (!used.has(k)) dropped.push(p.name); });
+  return { inDomain, dropped };
+}
+
+/** Reflect a mesh across the line coordinate[axis] = c; nodes on the line are shared. */
+function reflect(pts, tris, label, axis, c, eps, relabel) {
+  const n = pts.length / 2;
+  const P = pts.slice();
+  const image = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = pts[2 * i + axis];
+    if (Math.abs(v - c) < eps) { image[i] = i; continue; }
+    image[i] = P.length / 2;
+    P.push(axis === 0 ? 2 * c - pts[2 * i] : pts[2 * i], axis === 1 ? 2 * c - pts[2 * i + 1] : pts[2 * i + 1]);
+  }
+  const T = tris.slice();
+  const L = label.slice();
+  for (let t = 0; t < tris.length / 3; t++) {
+    const a = image[tris[3 * t]], b = image[tris[3 * t + 1]], cc = image[tris[3 * t + 2]];
+    T.push(a, cc, b);                                   // a reflection flips orientation
+    L.push(relabel(label[t], (P[2 * a] + P[2 * b] + P[2 * cc]) / 3, (P[2 * a + 1] + P[2 * b + 1] + P[2 * cc + 1]) / 3));
+  }
+  return { pts: P, tris: T, label: L };
+}
+
+/**
+ * The whole cut from a wedge between the rays at angles a0 and a1 = a0 + π/n about c (both
+ * mirror lines): reflect it across the ray a1 into a sector of angle 2π/n, then turn that n
+ * times. Nodes on shared rays (and the centre) are welded exactly, by index.
+ */
+function rotateSector(pts, tris, label, c, a0, a1, n, eps, relabel) {
+  const nw = pts.length / 2;
+  const onRay = (i, a) => {
+    const dy = pts[2 * i] - c[0], dz = pts[2 * i + 1] - c[1];
+    return Math.abs(-Math.sin(a) * dy + Math.cos(a) * dz) < eps && Math.cos(a) * dy + Math.sin(a) * dz > -eps;
+  };
+  // reflect across the line at angle a1
+  const ux = Math.cos(a1), uz = Math.sin(a1);
+  const P = pts.slice();
+  const image = new Int32Array(nw);
+  for (let i = 0; i < nw; i++) {
+    if (onRay(i, a1)) { image[i] = i; continue; }
+    const dy = pts[2 * i] - c[0], dz = pts[2 * i + 1] - c[1];
+    const p = dy * ux + dz * uz;
+    image[i] = P.length / 2;
+    P.push(c[0] + 2 * p * ux - dy, c[1] + 2 * p * uz - dz);
+  }
+  const T = tris.slice();
+  const L = label.slice();
+  const centroid = (Q, a, b, cc) => [(Q[2 * a] + Q[2 * b] + Q[2 * cc]) / 3, (Q[2 * a + 1] + Q[2 * b + 1] + Q[2 * cc + 1]) / 3];
+  for (let t = 0; t < tris.length / 3; t++) {
+    const a = image[tris[3 * t]], b = image[tris[3 * t + 1]], cc = image[tris[3 * t + 2]];
+    T.push(a, cc, b);
+    L.push(relabel(label[t], ...centroid(P, a, b, cc)));
+  }
+  // the sector's first ray (a0) and its image (the next sector's first ray)
+  const ns = P.length / 2;
+  const first = [];
+  for (let i = 0; i < nw; i++) if (onRay(i, a0)) first.push(i);
+  const isImage = new Int32Array(ns).fill(-1);
+  for (const i of first) if (image[i] !== i) isImage[image[i]] = i;
+  const out = P.slice();
+  const tr = T.slice();
+  const lab = L.slice();
+  let prev = Int32Array.from({ length: ns }, (_, i) => i);
+  for (let k = 1; k < n; k++) {
+    const ang = (TAU * k) / n, ca = Math.cos(ang), sa = Math.sin(ang);
+    const G = new Int32Array(ns).fill(-1);
+    for (const i of first) G[i] = prev[image[i]];                 // shared with the previous sector
+    for (let i = 0; i < ns; i++) {
+      if (G[i] >= 0) continue;
+      if (k === n - 1 && isImage[i] >= 0) { G[i] = isImage[i]; continue; }   // closes onto sector 0
+      const dy = P[2 * i] - c[0], dz = P[2 * i + 1] - c[1];
+      G[i] = out.length / 2;
+      out.push(c[0] + dy * ca - dz * sa, c[1] + dy * sa + dz * ca);
+    }
+    for (let t = 0; t < L.length; t++) {
+      const a = G[T[3 * t]], b = G[T[3 * t + 1]], cc = G[T[3 * t + 2]];
+      tr.push(a, b, cc);
+      lab.push(relabel(L[t], ...centroid(out, a, b, cc)));
+    }
+    prev = G;
+  }
+  return { pts: out, tris: tr, label: lab };
 }

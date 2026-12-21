@@ -135,7 +135,7 @@ export class Settings {
         class: 'tplcard' + (s.model.template === key ? ' current' : ''), type: 'button',
         onclick: () => s.loadTemplate(key, s.model.template === key ? s.model.templateOptions : undefined),
       },
-      h('span', { class: 'tpl-icon', html: ICONS[{ planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa', sheet: 'tplSheet' }[key]] }),
+      h('span', { class: 'tpl-icon', html: ICONS[{ planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa', sheet: 'tplSheet', dg: 'tplDg', hex: 'tplHex' }[key]] }),
       h('span', { class: 'tpl-text' }, h('b', null, t.label), h('span', null, t.description))),
       this.templateOptionRows(key),
     ]));
@@ -732,6 +732,16 @@ export class Settings {
         this.field('Oxide penetration', this.num(st.penetration, set('penetration'), 'sp-pen'), 'nm'),
         h('p', { class: 'note' }, 'With penetration 0 the wavefunctions vanish at the semiconductor surface (hard walls). '
           + 'A positive value lets them leak into that much of the surrounding dielectric.')),
+      this.sec('Symmetry',
+        this.field('Use symmetry', this.seg([['on', 'On'], ['off', 'Off']], st.symmetry ? 'on' : 'off',
+          (v) => s.setPhysicsSettings(ph.id, { symmetry: v === 'on' }))),
+        h('p', { class: 'note' }, 'Whatever a gate all around shuts off (the buried oxide under a nanowire) is left out. '
+          + 'When the rest is mirror symmetric (outlines, materials, doping, gates), only half or a quarter is meshed and reflected; '
+          + 'when it also looks the same after turning by 360°/n (a square n = 4, a hexagon 6), one wedge is meshed, reflected and turned. '
+          + 'A round wire is meshed as thin sectors: with isotropic bands (electrons in one Γ valley, effective mass) each angular momentum '
+          + 'is then a radial cut of the cylinder. Poisson is solved on one node of each set of images, and every valley splits into '
+          + 'independent blocks, one per angular momentum m (paired ±m solved once) or mirror parity. Silicon\'s valleys keep only the '
+          + '4-fold rotation, k·p models too. The answer does not change; subbands are reported per block.')),
       this.sec('Mesh',
         autoNum('hq', 'nm', 'Semiconductor size', `${semiconductorSize({ ...st, hq: 'auto' })} nm`),
         autoNum('states', '', 'Subbands', '8 per valley (k·p: 16), more as needed'),
@@ -771,6 +781,8 @@ export class Settings {
         ...Object.entries(p.line_density).map(([c, v]) => [c === 'electron' ? 'Electrons per length' : 'Holes per length', `${fmtNum(v)} nm⁻¹`]),
         ['Iterations', `${p.iterations}${p.converged ? '' : ' (not converged)'}`],
         ['Mesh', `${fmtInt(d.vertices)} vertices, ${fmtInt(d.triangles)} triangles`],
+        ...(d.symmetry?.ops?.length ? [['Symmetry', `${d.symmetry.ops.map((o) => (/^C\d+$/.test(o) && o !== 'C2' ? `${o.slice(1)}-fold rotation` : o)).join(', ')}: `
+          + `Poisson ${fmtInt(d.symmetry.poisson[0])} → ${fmtInt(d.symmetry.poisson[1])} unknowns`]] : []),
         ...Object.entries(d.edited_kp || {}).map(([c, m]) => [`Edited k·p (${c}s)`, m.join(', ')]),
         ...Object.entries(d.unknowns).map(([c, n]) => [`Unknowns (${c}s)`, fmtInt(n)]),
         ['Temperature', `${d.temperature} K`],

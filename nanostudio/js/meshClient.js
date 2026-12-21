@@ -57,7 +57,7 @@ export class MeshClient {
 
   /**
    * Conforming triangle mesh of the cut x = x0 (cutmesh.js), built in a worker.
-   * opts: { h, cf, growth, relax, hq, semiParts: [part ids] }.
+   * opts: { h, cf, growth, relax, hq, semiParts, condParts: [part ids], symmetry, radial }.
    */
   async cut(model, x0, opts) {
     const plain = { parts: model.parts.map((p) => ({ ...p })) };
@@ -73,7 +73,8 @@ export class MeshClient {
     }
     const { meshCut } = await import('./cutmesh.js');
     const semi = new Set(opts.semiParts || []);
-    return meshCut(plain, x0, { ...opts, isSemi: (part) => semi.has(part.id) });
+    const cond = new Set(opts.condParts || []);
+    return meshCut(plain, x0, { ...opts, isSemi: (part) => semi.has(part.id), isCond: (part) => cond.has(part.id) });
   }
 
   /** Stop a running build. */

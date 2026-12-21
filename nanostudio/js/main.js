@@ -89,8 +89,15 @@ async function cutMesh(model, ph) {
   const st = ph.settings;
   const s = meshSettings(store.model);
   const x0 = st.cut === 'auto' ? defaultCut(model.parts) : st.cut;
-  const semiParts = model.parts.filter((p) => MATERIAL_MAP[p.material]?.category === 'semiconductor').map((p) => p.id);
-  const opts = { h: s.h, cf: s.cf, growth: s.growth, relax: s.relax, hq: semiconductorSize(st), semiParts };
+  const cat = (p) => MATERIAL_MAP[p.material]?.category;
+  const semiParts = model.parts.filter((p) => cat(p) === 'semiconductor').map((p) => p.id);
+  const condParts = model.parts.filter((p) => cat(p) === 'conductor').map((p) => p.id);
+  // isotropic bands in the cut (electrons, effective mass, one Γ valley): a round cut may then
+  // be meshed as thin radial wedges, one angular momentum per block
+  const radial = st.carriers === 'electron' && st.electronModel === 'effective_mass'
+    && model.parts.filter((p) => cat(p) === 'semiconductor').every((p) => GAMMA_VALLEY.has(p.material));
+  const opts = { h: s.h, cf: s.cf, growth: s.growth, relax: s.relax, hq: semiconductorSize(st), semiParts, condParts,
+    symmetry: st.symmetry, radial };
   const key = JSON.stringify([model.parts, x0, opts]);
   if (store.cutMesh && key === cutKey) return store.cutMesh;
   store.log(`Meshing the cross-section at x = ${round(x0, 3)} nm (Mesh 1 settings, ${opts.hq} nm in the semiconductors)…`, 'info', 'cutmesh');
@@ -99,7 +106,7 @@ async function cutMesh(model, ph) {
   cutKey = key;
   store.setCutMesh(mesh);
   store.log(`Cross-section mesh: ${fmtInt(mesh.nv)} vertices, ${fmtInt(mesh.nt)} triangles, worst quality ${mesh.qmin.toFixed(2)}`
-    + ` (${((performance.now() - t0) / 1000).toFixed(1)} s).`, 'ok', 'cutmesh');
+    + `${meshSymmetryNote(mesh.symmetry)} (${((performance.now() - t0) / 1000).toFixed(1)} s).`, 'ok', 'cutmesh');
   return mesh;
 }
 
@@ -145,6 +152,8 @@ async function compute() {
       resultsPanel?.setBusy(false);
       store.setResults({ result: e.result, model, job: e.id, base: e.base, physicsId: ph.id, name: ph.name });
       const last = e.result.points[e.result.points.length - 1];
+      const sym = symmetrySummary(e.result.device.symmetry);
+      if (sym) store.log(sym, 'info');
       store.log(`${ph.name} finished in ${e.seconds.toFixed(1)} s`
         + (last.converged ? '.' : ' but did NOT converge; see Messages.'), last.converged ? 'ok' : 'warn');
     } else if (e.type === 'error' || e.type === 'cancelled') {
@@ -163,6 +172,48 @@ async function compute() {
     resultsPanel?.setBusy(false);
     store.log(err.message, 'error');
   }
+}
+
+// semiconductors whose effective-mass conduction band is one isotropic Γ valley (as in the
+// solver's nanosolve/kp/params.py); silicon and germanium have anisotropic valleys
+const GAMMA_VALLEY = new Set(['GaAs', 'InGaAs', 'InAs', 'InP']);
+
+/** What the mesher did to make the cut mesh smaller (screening, mirrors, rotation). */
+function meshSymmetryNote(sy) {
+  if (!sy) return '';
+  const out = [];
+  if (sy.screened?.length) out.push(`${sy.screened.join(', ')} left out (shut off by the gate metal)`);
+  if (sy.rot) {
+    out.push(sy.round
+      ? `round: meshed as ${sy.rot} sectors from one wedge of ${(180 / sy.rot).toFixed(sy.rot > 36 ? 1 : 0)}°, reflected and turned`
+      : `symmetric under ${sy.rot}-fold rotation and mirrors: one wedge of ${(180 / sy.rot).toFixed(0)}° was meshed, reflected and turned`);
+  } else if (sy.y || sy.z) {
+    const mirrors = [sy.y && 'y', sy.z && 'z'].filter(Boolean);
+    out.push(`mirror symmetric in ${mirrors.join(' and ')}, so ${sy.factor === 4 ? 'a quarter' : 'half'} was meshed and reflected`);
+  }
+  return out.length ? `; ${out.join('; ')}` : '';
+}
+
+const opName = (o) => ({ My: 'mirror y', Mz: 'mirror z', C2: 'rotation by 180°' }[o] || (/^C\d+$/.test(o) ? `${o.slice(1)}-fold rotation` : o));
+
+/** One line on the symmetry the solver used: operations, and how much smaller the equations got. */
+function symmetrySummary(sym) {
+  if (!sym || !sym.ops?.length) return '';
+  const [n, nr] = sym.poisson;
+  const parts = [`Symmetry used: ${sym.ops.map(opName).join(', ')}. Poisson ${fmtInt(n)} → ${fmtInt(nr)} unknowns`];
+  for (const [c, list] of Object.entries(sym.blocks || {})) {
+    const vs = (list || []).filter(Boolean);
+    if (!vs.length) continue;
+    const many = Math.max(...vs.map((v) => v.blocks.length)) > 6;
+    const each = vs.map((v) => {
+      const sizes = v.blocks.map(([, m]) => m);
+      const txt = many ? `${v.blocks.length} blocks of at most ${fmtInt(Math.max(...sizes))}` : `blocks of ${sizes.map(fmtInt).join(' + ')}`;
+      return `${fmtInt(v.full)} → ${txt}`;
+    });
+    const same = each.every((e) => e === each[0]);
+    parts.push(`${c}s: ${same ? `each valley ${each[0]}` : vs.map((v, i) => `${v.valley} ${each[i]}`).join(', ')}`);
+  }
+  return parts.join('; ') + '.';
 }
 
 /** Download the Hamiltonian and overlap matrices of the shown results (bias point `point`, -1: last). */
@@ -334,7 +385,7 @@ function contextMenu(at, id) {
   ]);
 }
 
-const TEMPLATE_ICON = { planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa', sheet: 'tplSheet' };
+const TEMPLATE_ICON = { planar: 'tplPlanar', finfet: 'tplFinfet', gaa: 'tplGaa', sheet: 'tplSheet', dg: 'tplDg', hex: 'tplHex' };
 const hasSel = () => !!store.selectedId;
 const toggle = (key) => () => store.setView({ [key]: !store.view[key] });
 
@@ -355,6 +406,8 @@ const defs = {
   tplPlanar: { label: 'Planar MOSFET', icon: 'tplPlanar', title: TEMPLATES.planar.description, run: () => store.loadTemplate('planar') },
   tplFinfet: { label: 'FinFET', icon: 'tplFinfet', title: TEMPLATES.finfet.description, run: () => store.loadTemplate('finfet') },
   tplGaa: { label: 'Nanowire GAA', icon: 'tplGaa', title: TEMPLATES.gaa.description, run: () => store.loadTemplate('gaa') },
+  tplDg: { label: 'Double gate', icon: 'tplDg', title: TEMPLATES.dg.description, run: () => store.loadTemplate('dg') },
+  tplHex: { label: 'Hexagonal wire', icon: 'tplHex', title: TEMPLATES.hex.description, run: () => store.loadTemplate('hex') },
   tplSheet: {
     label: 'Nanosheet GAA', icon: 'tplSheet', title: TEMPLATES.sheet.description,
     menu: () => {
@@ -552,7 +605,7 @@ const tabs = [
   },
   {
     id: 'geometry', label: 'Geometry', groups: [
-      { label: 'Device Templates', items: ['tplPlanar', 'tplFinfet', 'tplGaa', 'tplSheet'] },
+      { label: 'Device Templates', items: ['tplPlanar', 'tplFinfet', 'tplDg', 'tplGaa', 'tplHex', 'tplSheet'] },
       { label: 'Primitives', items: ['add:block', 'add:cylinder', 'add:tube', 'add:wrap', 'add:frame', 'add:profile'] },
       { label: 'Operations', items: ['focus', 'move', 'attach', 'duplicate', 'delete'] },
       { label: 'Plot', items: ['showGeometry'] },

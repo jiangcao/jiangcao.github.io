@@ -132,14 +132,16 @@ def _net_doping(part):
 
 def grid_mesh(cs):
     """Triangulate a rasterised cross-section (geometry.CrossSection): two triangles per cell,
-    diagonals alternating so the mesh has no preferred direction."""
+    in a "union jack" pattern (in each quadrant the diagonals point to the centre), so a grid
+    with an even number of cells each way is mirror symmetric about both centre lines and the
+    solver can use that symmetry."""
     ny, nz = cs.shape
     idx = np.arange(ny * nz).reshape(ny, nz)
     Y, Z = np.meshgrid(cs.y, cs.z, indexing="ij")
     pts = np.stack([Y.ravel(), Z.ravel()], axis=1)
     a, b = idx[:-1, :-1], idx[1:, :-1]
     c, d = idx[1:, 1:], idx[:-1, 1:]
-    flip = ((np.arange(ny - 1)[:, None] + np.arange(nz - 1)[None, :]) % 2).astype(bool)
+    flip = (np.arange(ny - 1)[:, None] < (ny - 1) / 2) ^ (np.arange(nz - 1)[None, :] < (nz - 1) / 2)
     t1 = np.where(flip[..., None], np.stack([a, b, d], -1), np.stack([a, b, c], -1))
     t2 = np.where(flip[..., None], np.stack([b, c, d], -1), np.stack([a, c, d], -1))
     tris = np.concatenate([t1.reshape(-1, 3), t2.reshape(-1, 3)])

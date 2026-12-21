@@ -49,7 +49,7 @@ def snapshot(dev, potentials, voltages):
     for c, reg in dev.regions.items():
         regions[c] = dict(nodes=reg.nodes.copy(), valleys=[
             dict(D=v["D"], name=v["name"], g=float(v["g"]), bands=[str(b) for b in v["table"].bands])
-            for v in reg.valleys])
+            for v in getattr(reg, "export_valleys", reg.valleys)])
     M = dev.mesh
     return dict(regions=regions, pts=M.pts.copy(), tris=M.tris.copy(), x0=float(M.x0),
                 potentials=[np.asarray(p, float).copy() for p in potentials], voltages=[float(v) for v in voltages])

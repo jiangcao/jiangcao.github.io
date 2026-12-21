@@ -196,8 +196,9 @@ def rasterise(model, x0=None, h=0.25, margin=0.0, max_nodes=250_000):
     boxes = np.array([part_box_yz(p)[:4] for p in cut])
     y0, y1 = boxes[:, 0].min() - margin, boxes[:, 1].max() + margin
     z0, z1 = boxes[:, 2].min() - margin, boxes[:, 3].max() + margin
-    ny = max(3, int(math.ceil((y1 - y0) / h - 1e-9))) + 1
-    nz = max(3, int(math.ceil((z1 - z0) / h - 1e-9))) + 1
+    # an even number of cells each way: the centre lines are grid lines (symmetric meshes)
+    ny = 2 * max(2, int(math.ceil((y1 - y0) / h / 2 - 1e-9))) + 1
+    nz = 2 * max(2, int(math.ceil((z1 - z0) / h / 2 - 1e-9))) + 1
     if ny * nz > max_nodes:
         raise ValueError(f"the grid would have {ny * nz} nodes; use a coarser spacing than {h} nm")
     y = np.linspace(y0, y1, ny)

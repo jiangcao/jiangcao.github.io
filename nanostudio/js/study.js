@@ -26,6 +26,7 @@ export const STUDY_DEFAULTS = {
   hq: 'auto',           // largest element in the semiconductors (nm), or 'auto'
   states: 'auto',
   penetration: 0,       // nm of dielectric included in the quantum region
+  symmetry: true,       // mesh and solve symmetric cuts on their fundamental domain
 };
 
 const num = (v, d, lo = -Infinity, hi = Infinity) => (Number.isFinite(+v) && +v >= lo && +v <= hi ? +v : d);
@@ -48,6 +49,7 @@ export function normalizeStudy(s) {
     hq: (s.hq ?? s.h) === 'auto' || (s.hq ?? s.h) == null ? 'auto' : num(s.hq ?? s.h, 'auto', 0.05, 2),
     states: s.states === 'auto' || s.states == null ? 'auto' : Math.round(num(s.states, 'auto', 1, 64)),
     penetration: num(s.penetration, d.penetration, 0, 5),
+    symmetry: s.symmetry !== false,
   };
 }
 
@@ -119,6 +121,7 @@ export function solveRequest(model, physics, mesh) {
       temperature: s.temperature,
       states: s.states === 'auto' ? null : s.states,
       penetration: s.penetration,
+      symmetry: s.symmetry,
       ...(Object.keys(kp).length ? { kp_tables: kp } : {}),
     },
     mesh: mesh ? {

@@ -26,6 +26,7 @@ from .constants import HB2M
 from .eigen import eig_near, nested_dissection
 from .fermi import fd_minus_half
 from .kp.discretize import discretise
+from .symmetry import power, rotation_subgroups, valley_blocks, valley_set_keeps
 
 _GL_K = 16           # Gauss-Legendre k_x points (24 agree to 1e-7 in the carrier density)
 _STATE_TOL = 2e-5    # eV: residual ||H psi - E psi|| of every computed state
@@ -65,32 +66,110 @@ def _more_states(nv, E, mu, kT, side):
 class QuantumRegion:
     """Discretised k.p model of one carrier type over the quantum part of the cross-section."""
 
-    def __init__(self, carrier, valley_tables, tri_table, mesh, sigma_side):
+    def __init__(self, carrier, valley_tables, tri_table, mesh, sigma_side, symmetry=None, split=True):
         """valley_tables: list over valleys of lists over materials (absolute-energy KPTables);
-        tri_table: per triangle, index into those lists (-1 outside the quantum region)."""
+        tri_table: per triangle, index into those lists (-1 outside the quantum region);
+        symmetry: {op: node permutation} of the mesh (nanosolve.symmetry.node_maps), or None.
+
+        With symmetry, every valley is split into symmetry blocks (symmetry.valley_blocks) and
+        each block is solved as an independent, smaller problem; densities are always computed
+        on the full set of nodes, so everything downstream is unchanged. The operations must
+        keep the potential: Device first narrows them with invariant_ops (over all regions),
+        then calls split (split=False: not yet); given here, they are used as they are."""
         self.carrier = carrier            # 'electron' or 'hole'
         self.side = sigma_side            # +1: states above the edge (electrons), -1: below (holes)
-        self.valleys = []
-        order = None
+        self.export_valleys = []           # the full (unreduced) valleys, for the .npz export
         for tables in valley_tables:
             D = discretise(tables, tri_table, mesh)
-            if order is None:
-                order = nested_dissection(D.coords, D.graph())
             t0 = tables[0]
-            self.valleys.append(dict(
-                D=D, table=t0, g=t0.degeneracy, name=t0.name,
-                parabolic=(D.nb == 1 and D.H1.nnz == 0),
-                order=order, state={},
-            ))
-        D0 = self.valleys[0]["D"]
+            self.export_valleys.append(dict(D=D, table=t0, g=t0.degeneracy, name=t0.name))
+        D0 = self.export_valleys[0]["D"]
         self.active = D0.active
         self.index = D0.index
         self.nodes = np.flatnonzero(self.active)
         self.volume = D0.volume
+        if split:
+            self.split(symmetry)
+
+    def _active(self, symmetry):
+        """The operations restricted to the active nodes (those that keep the active set)."""
+        out = {}
+        for op, perm in (symmetry or {}).items():
+            img = perm[self.nodes]
+            if np.all(self.active[img]):
+                out[op] = np.searchsorted(self.nodes, img)
+        return out
+
+    def invariant_ops(self, symmetry):
+        """The operations (full-mesh permutations) that map the set of valleys onto itself, so
+        that the carrier density, and with it the potential, keeps them. A rotation of the mesh
+        is reduced to its largest such subgroup (a round wire's C40 to C4 for silicon, whose
+        valleys along y and z are anisotropic and swap under C4)."""
+        if not symmetry:
+            return {}
+        act = self._active(symmetry)
+        Ds = [v["D"] for v in self.export_valleys]
+        gs = [v["g"] for v in self.export_valleys]
+        bands = self.export_valleys[0]["table"].bands
+        out = {}
+        for op, perm in symmetry.items():
+            if op not in act:
+                continue
+            for name, k in rotation_subgroups(op):
+                if valley_set_keeps(Ds, gs, bands, name, power(act[op], k)):
+                    out[name] = power(perm, k)
+                    break
+        return out
+
+    def split(self, symmetry):
+        """(Re)build the entries that are solved: whole valleys, or their symmetry blocks."""
+        self.valleys = []
+        self.symmetry = []                 # per valley: (ops, [(block label, size)]) or None
+        active_perm = self._active(symmetry)
+        order = None
+        cache = {}
+        for vi, ev in enumerate(self.export_valleys):
+            D, t0 = ev["D"], ev["table"]
+            vs = valley_blocks(D, active_perm, t0.bands, cache) if active_perm else None
+            parabolic = D.nb == 1 and D.H1.nnz == 0
+            if vs is None or len(vs.blocks) == 0:
+                if order is None:
+                    order = nested_dissection(D.coords, D.graph())
+                self.valleys.append(dict(D=D, table=t0, g=t0.degeneracy, name=t0.name, parabolic=parabolic,
+                                         order=order, state={}, parent=vi, B=None, nb_full=D.nb, partner=None))
+                self.symmetry.append(None)
+                continue
+            for blk in vs.blocks:
+                R = ReducedD(D, blk)
+                self.valleys.append(dict(
+                    D=R, table=t0, g=t0.degeneracy, name=f"{t0.name} · {blk.label}", parabolic=parabolic,
+                    order=nested_dissection(R.coords, R.graph()), state={}, parent=vi, B=blk.B,
+                    nb_full=D.nb, partner=blk.partner, average=blk.average, mult=blk.mult,
+                    nev_share=len(vs.blocks)))
+            self.symmetry.append((vs.ops, [(b.label, b.B.shape[1]) for b in vs.blocks]))
+        self.ops = active_perm
 
     @property
     def size(self):
-        return sum(v["D"].size for v in self.valleys)
+        """Unknowns of the largest problem solved (a symmetry block, or a whole valley)."""
+        return max(v["D"].size for v in self.valleys)
+
+    @property
+    def full_size(self):
+        return sum(v["D"].size for v in self.export_valleys)
+
+    def _prob(self, v, X):
+        """Node probabilities (nodes, states) of states X of entry v (a block: expanded to all nodes;
+        a block that stands for its mirror partner too: plus the partner's mirrored density)."""
+        if v.get("B") is not None:
+            X = v["B"] @ X
+        p = (np.abs(X) ** 2).reshape(X.shape[0] // v["nb_full"], v["nb_full"], X.shape[1]).sum(1)
+        if v.get("partner") is not None:
+            p = p + p[v["partner"]]
+        if v.get("average") is not None:
+            S, St = v["average"]
+            p = 2 * (S @ (St @ p))
+        return p
 
     def solve(self, V, kT, nev, edges, mu=0.0, keep=6):
         """Subbands and density for node potential energy V (eV, on active nodes).
@@ -100,16 +179,29 @@ class QuantumRegion:
         """
         density = np.zeros(self.nodes.size)
         out = []
-        for v, edge in zip(self.valleys, edges):
+        # the potential is symmetric (Poisson on orbits, symmetric charges): remove round-off
+        V = np.asarray(V, float)
+        for perm in self.ops.values():
+            V = 0.5 * (V + V[perm])
+        for v in self.valleys:
+            edge = edges[v["parent"]]
+            Vp = v.get("V_prev")
+            # A symmetry block whose lowest subband was far beyond the window holds no carriers
+            # until the potential moves by that much (a level moves by at most max |dV|): the
+            # many high angular momenta of a round wire are not solved again on every iteration.
+            if v.get("B") is not None and v.get("last") is not None and Vp is not None:
+                gap = (self.side * (v["emin"] - mu) - np.abs(V - Vp).max()) / kT
+                if gap > _COVER_KT + 8.0:
+                    out.append(_skipped(v["last"]))
+                    continue
             # Warm-start from earlier states only while the potential moved little since the
             # last solve; after a big change (a new bias point) start afresh, so that no state that
             # moved into the window can be missed.
-            Vp = v.get("V_prev")
             if Vp is None or np.abs(V - Vp).max() > _REUSE_DV:
                 _forget(v)
             v["V_prev"] = np.array(V, copy=True)
             # enough subbands to reach _COVER_KT above the Fermi level (more where it is high)
-            nv = max(nev, v.get("nev", nev))
+            nv = v.get("nev") or max(4, -(-nev // v.get("nev_share", 1)) // 2 * 2)
             while True:
                 n_nodes, info = self._valley(v, edge, V, kT, nv, mu, keep)
                 nv = max(nv, info.pop("nev_used", nv))      # k.p grows its count on k_x = 0 solves
@@ -122,6 +214,8 @@ class QuantumRegion:
             v["nev"] = nv
             info["states"] = nv
             info["coverage_kT"] = float(cover)
+            v["emin"] = (min(E) if self.side > 0 else max(E)) if E else np.inf * self.side
+            v["last"] = info
             density += n_nodes
             out.append(info)
         coverage = min(o["coverage_kT"] for o in out) if out else 0.0
@@ -139,12 +233,14 @@ class QuantumRegion:
         xmax = max([np.max(q["x"]) for q in parts if q["x"].size] + [x_lo + 1.0]) + dx
         edges = np.arange(x_lo, min(xmax, 400.0) + dx, dx)
         nb = edges.size - 1
-        L = np.zeros((self.nodes.size, nb))
+        # one matrix product: node probabilities (nodes, states) x per-state bin weights
+        probs, weights = [], []
         for q in parts:
             if q["kind"] == "parabolic":
                 # states of a 1-D parabolic subband with x <= x_n: C(X) = A sqrt(x_n - X)
                 cum = q["A"][:, None] * np.sqrt(np.maximum(q["x"][:, None] - edges[None, :], 0.0))
-                L += q["prob"] @ (cum[:, :-1] - cum[:, 1:])
+                probs.append(q["prob"])
+                weights.append(cum[:, :-1] - cum[:, 1:])
             else:
                 for pk, xk, wk in zip(q["prob"], q["xs"], q["w"]):
                     b = np.floor((xk - x_lo) / dx).astype(int)
@@ -152,7 +248,9 @@ class QuantumRegion:
                     if ok.any():
                         onehot = np.zeros((ok.sum(), nb))
                         onehot[np.arange(ok.sum()), b[ok]] = wk[ok]
-                        L += pk[:, ok] @ onehot
+                        probs.append(pk[:, ok])
+                        weights.append(onehot)
+        L = np.hstack(probs) @ np.vstack(weights) if probs else np.zeros((self.nodes.size, nb))
         x_tail = -float(coverage) if np.isfinite(coverage) else x_lo
         near = (edges[:-1] >= x_tail) & (edges[:-1] < x_tail + 2.0)
         tail = L[:, near].sum(1) / (2.0 if near.any() else 1.0)
@@ -163,7 +261,7 @@ class QuantumRegion:
         D = v["D"]
         Vmin = (V.min() if self.side > 0 else V.max())
         sigma = edge + Vmin - self.side * 0.05
-        info = dict(name=v["name"], degeneracy=v["g"])
+        info = dict(name=v["name"], degeneracy=v["g"], valley=v["parent"], mult=v.get("mult", 1))
         if v["parabolic"]:
             E, X, v["state"]["k0"] = eig_near(D.at(0.0, V), sigma, nev, v["order"], D.nb,
                                               v["state"].get("k0"), res_tol=2e-5)
@@ -171,7 +269,7 @@ class QuantumRegion:
             E, X = E[keepside], X[:, keepside]
             srt = np.argsort(E * self.side)
             E, X = E[srt], X[:, srt]
-            prob = (np.abs(X) ** 2).reshape(-1, D.nb, X.shape[1]).sum(1)      # (nodes, states)
+            prob = self._prob(v, X)                                           # (nodes, states)
             eta = self.side * (mu - E) / kT
             h2 = np.real(np.sum(X.conj() * (D.H2 @ X), axis=0))    # <psi|H2|psi> (eV nm^2)
             curv = np.abs(h2)
@@ -252,7 +350,7 @@ class QuantumRegion:
             E_near = e
             Ek[i, :e.size] = np.sort(e * self.side) * self.side
             f = _fermi(self.side * (mu - e) / kT)
-            pr = (np.abs(X) ** 2).reshape(-1, D.nb, X.shape[1]).sum(1)
+            pr = self._prob(v, X)
             n_nodes += pr @ (f * wk[i] * v["g"])
             xk = self.side * (mu - e) / kT
             near = xk > -40.0
@@ -261,7 +359,7 @@ class QuantumRegion:
             lw.append(np.full(near.sum(), wk[i] * v["g"]))
         v["kstates"] = new
         X0k = st0["X"][:, srt0[:keep]]
-        prob = (np.abs(X0k) ** 2).reshape(-1, D.nb, X0k.shape[1]).sum(1)
+        prob = self._prob(v, X0k)
         kp, disp = _dispersion(E, Ek, ks, keep, self.side)
         return n_nodes, prob, dict(_ldos=dict(kind="kp", prob=lprob, xs=lx, w=lw,
                                               x=np.concatenate(lx) if lx else np.zeros(0)),
@@ -283,7 +381,7 @@ class QuantumRegion:
         """
         D = v["D"]
         Vn = np.asarray(V, float)
-        H0V = D.H0 + _diag(Vn, D.nb)
+        H0V = D.at(0.0, Vn)
         # k_x = 0, with enough states to reach _COVER_KT beyond the Fermi level
         H00 = D.at(0.0, Vn)
         st0 = v.get("st0")
@@ -359,24 +457,22 @@ class QuantumRegion:
         lo, hi = sorted((sigma, sigma + far))
         m = Q.shape[1]
         Ek = np.full((len(ks), m), np.nan)
-        Dred = np.zeros((m, m), complex)          # reduced density matrix, sum_k,n occ |c><c|
+        n_nodes = np.zeros(self.nodes.size)
         lprob, lx, lw = [], [], []
         for i, kt in enumerate(ks):
             e, c = la.eigh(h[0] + kt * h[1] + kt * kt * h[2], subset_by_value=(lo, hi), driver="evr")
             Ek[i, :e.size] = e
             f = _fermi(self.side * (mu - e) / kT)
-            Dred += (c * (f * wk[i] * v["g"])) @ c.conj().T
             xk = self.side * (mu - e) / kT
             near = xk > -40.0
             if near.any():
-                Yk = Q @ c[:, near]
-                lprob.append((np.abs(Yk) ** 2).reshape(-1, D.nb, Yk.shape[1]).sum(1))
+                pr = self._prob(v, Q @ c[:, near])
+                n_nodes += pr @ (f[near] * wk[i] * v["g"])
+                lprob.append(pr)
                 lx.append(xk[near])
                 lw.append(np.full(near.sum(), wk[i] * v["g"]))
-        pn = np.real(np.sum((Q @ Dred) * Q.conj(), axis=1))
-        n_nodes = pn.reshape(-1, D.nb).sum(1)
         X0k = Q @ c0[:, ok[:keep]]
-        prob = (np.abs(X0k) ** 2).reshape(-1, D.nb, X0k.shape[1]).sum(1)
+        prob = self._prob(v, X0k)
         # dispersion of the lowest subbands (for plots): k_x = 0 plus the grid
         order = np.argsort(ks)
         kp = np.r_[0.0, ks[order]]
@@ -390,6 +486,17 @@ class QuantumRegion:
                                    kmax=kmax, basis=m, basis_residual=resid, mass=None, n1d=None)
 
 
+def _skipped(info):
+    """The report of a symmetry block that was not solved again: its last subbands, no carriers."""
+    out = {k: val for k, val in info.items() if k != "_ldos"}
+    out["coverage_kT"] = np.inf
+    out["skipped"] = True
+    if info.get("n1d") is not None:
+        out["n1d"] = [0.0] * len(info["n1d"])
+    out["_ldos"] = dict(kind="kp", prob=[], xs=[], w=[], x=np.zeros(0))
+    return out
+
+
 def _dispersion(E, Ek, ks, keep, side):
     """k_x = 0 plus the grid, sorted per k_x: the lowest `keep` subbands for plots."""
     order = np.argsort(ks)
@@ -398,6 +505,43 @@ def _dispersion(E, Ek, ks, keep, side):
     Ep = np.sort(Ep * side, axis=1) * side
     nkeep = min(keep, int(np.sum(np.isfinite(Ep[0]))))
     return np.r_[0.0, ks[order]].tolist(), [Ep[:, n].tolist() for n in range(nkeep)]
+
+
+class ReducedD:
+    """A symmetry block B^+ H(k_x) B of a discretised valley (same interface as Discretised).
+
+    Unknowns are the block's columns (nb = 1 for the solvers); the potential is symmetric, so
+    B^+ diag(V) B is diagonal with V at each column's orbit representative."""
+
+    def __init__(self, D, blk):
+        B = blk.B
+        BH = B.conj().T.tocsr()
+        mats = []
+        for M in (D.H0, D.H1, D.H2):
+            R = (BH @ M @ B).tocsr()
+            R = (0.5 * (R + R.conj().T)).tocsr()
+            R.data[np.abs(R.data) < 1e-14 * max(1.0, np.abs(R.data).max() if R.nnz else 1.0)] = 0
+            R.eliminate_zeros()
+            mats.append(R)
+        self.H0, self.H1, self.H2 = mats
+        self.nb = 1
+        self.col_node = blk.col_node
+        self.coords = D.coords[blk.col_node]
+
+    @property
+    def size(self):
+        return self.H0.shape[0]
+
+    def at(self, kx, potential=None):
+        H = self.H0 + kx * self.H1 + (kx * kx) * self.H2
+        if potential is not None:
+            H = H + _diag(np.asarray(potential, float)[self.col_node], 1)
+        return H.tocsr()
+
+    def graph(self):
+        A = (abs(self.H0) + abs(self.H1)).tocsr()
+        A.data[:] = 1
+        return A
 
 
 def _project(Q, H0V, D):
