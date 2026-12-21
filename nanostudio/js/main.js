@@ -683,7 +683,10 @@ solver.on((e) => {
   }
 });
 solver.connect().then((st) => {
-  if (st) store.log(`Connected to the solver on ${st.host || 'this computer'} (nanosolve ${st.version}, JAX ${st.jax}).`, 'ok');
+  if (st?.browser) {
+    store.log('No solver server found, so Compute will run the solver in this browser (Python in WebAssembly; '
+      + 'slower than a server, and the first run downloads about 40 MB). To use a server, see Physics → Solver Server.', 'info');
+  } else if (st) store.log(`Connected to the solver on ${st.host || 'this computer'} (nanosolve ${st.version}, ${st.backend || `JAX ${st.jax}`}).`, 'ok');
 });
 
 const msgEl = $('#messages');

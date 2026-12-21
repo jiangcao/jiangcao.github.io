@@ -168,7 +168,9 @@ export function kpView(ctx, ph) {
       ? 'Connect to a solver to load the k·p Hamiltonian: the solver builds it from the material parameters.'
       : !solver.has('kp_tables')
         ? 'This solver is too old to send k·p tables: update it (./remote.sh deploy, then ./remote.sh stop and start).'
-        : 'Loading the k·p Hamiltonian from the solver…';
+        : solver.inBrowser && !solver.browser.loaded
+          ? 'Loading the solver in this browser to build the k·p Hamiltonian (the first time downloads about 40 MB)…'
+          : 'Loading the k·p Hamiltonian from the solver…';
     return [head, h('div', { class: 'pad' }, ctx.solverCallout()), ctx.sec('Model', pick, intro),
       h('div', { class: 'pad' }, h('div', { class: 'callout' }, why)), !solver?.status ? ctx.serverSection() : null];
   }

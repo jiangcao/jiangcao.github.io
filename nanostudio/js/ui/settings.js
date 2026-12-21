@@ -624,9 +624,16 @@ export class Settings {
   solverCallout() {
     const solver = this.actions.solver?.();
     const st = solver?.status;
+    if (st?.browser) {
+      return h('div', { class: 'callout' }, h('b', null, 'Computing in this browser. '),
+        'No solver server answered', solver.problem ? ` (${solver.problem.replace(/\.$/, '')})` : '',
+        ', so Compute runs nanosolve here, in Python compiled to WebAssembly with NumPy and SciPy. '
+        + 'It needs no installation, but it is slower than a server, and the first run downloads about 40 MB. ',
+        this.btn('Look for a server again', () => solver.connect(), { cls: 'link' }));
+    }
     if (st) {
       return h('div', { class: 'callout ok' }, h('b', null, 'Solver connected. '),
-        `nanosolve ${st.version} with JAX ${st.jax} on ${st.host || 'this computer'} (${solver.base}).`);
+        `nanosolve ${st.version} with ${st.backend || `JAX ${st.jax}`} on ${st.host || 'this computer'} (${solver.base}).`);
     }
     return h('div', { class: 'callout warn' }, h('b', null, 'Solver not connected. '), solver?.problem || '',
       ' ', this.btn('Check again', () => solver?.connect(), { cls: 'link' }));

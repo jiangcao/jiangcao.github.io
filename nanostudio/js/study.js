@@ -155,11 +155,76 @@ function saveServerConfig(c) {
   try { localStorage.setItem(SERVER_KEY, JSON.stringify(c)); } catch { /* storage unavailable */ }
 }
 
+/** Servers to try, in order: the configured one, then a solver on this computer (uv run serve.py). */
 const CANDIDATES = (cfg) => {
-  if (cfg.url) return [cfg.url.replace(/\/+$/, '')];
   const own = location.protocol.startsWith('http') && /^(127\.0\.0\.1|localhost)$/.test(location.hostname)
     ? [location.origin] : [];
-  return [...own, 'http://127.0.0.1:8765', 'http://localhost:8765'].filter((v, i, a) => a.indexOf(v) === i);
+  const configured = cfg.url ? [cfg.url.replace(/\/+$/, '')] : [];
+  return [...configured, ...own, 'http://127.0.0.1:8765', 'http://localhost:8765'].filter((v, i, a) => a.indexOf(v) === i);
+};
+
+/** Base of the in-browser solver (results remember which solver made them). */
+export const BROWSER = 'browser';
+
+/** The solver run in this browser (Pyodide worker, solver.worker.js), used when no server answers. */
+class BrowserSolver {
+  constructor(onStatus) {
+    this.worker = null;
+    this.seq = 0;
+    this.pending = new Map();
+    this.onStatus = onStatus;
+    this.loaded = false;
+  }
+
+  start() {
+    if (this.worker) return this.worker;
+    const w = new Worker(new URL('./solver.worker.js', import.meta.url), { type: 'module' });
+    w.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'status') { this.loaded = /ready/.test(m.text); this.onStatus?.(m.text); return; }
+      const job = this.pending.get(m.id);
+      if (!job) return;
+      if (m.type === 'log') { job.onLog?.(m.line); return; }
+      this.pending.delete(m.id);
+      if (m.type === 'error') job.reject(new Error(m.message));
+      else job.resolve(m);
+    };
+    w.onerror = (e) => {
+      e.preventDefault();
+      this.fail(new Error(e.message || 'The in-browser solver failed to start.'));
+    };
+    this.worker = w;
+    return w;
+  }
+
+  fail(err) {
+    for (const job of this.pending.values()) job.reject(err);
+    this.pending.clear();
+    this.worker?.terminate();
+    this.worker = null;
+    this.loaded = false;
+  }
+
+  call(msg, onLog) {
+    const w = this.start();
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, onLog });
+      w.postMessage({ ...msg, id });
+    });
+  }
+
+  /** Stop a running solve: Python cannot be interrupted, so the worker is replaced. */
+  stop() {
+    const err = new Error('cancelled');
+    err.cancelled = true;
+    this.fail(err);
+  }
+}
+
+const BROWSER_STATUS = {
+  ok: true, browser: true, version: 'in this browser', host: 'this browser', jax: 'none (NumPy)',
+  backend: 'NumPy/SciPy in WebAssembly (Pyodide)', features: ['kp_tables', 'export_npz'],
 };
 
 export class SolverClient {
@@ -170,7 +235,11 @@ export class SolverClient {
     this.problem = '';     // why the last connection attempt failed
     this.job = null;
     this.listeners = new Set();
+    this.browser = new BrowserSolver((text) => this.emit({ type: 'log', lines: [text] }));
+    this.jobs = 0;
   }
+
+  get inBrowser() { return this.base === BROWSER; }
 
   on(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   emit(evt) { for (const fn of this.listeners) fn(evt); }
@@ -209,12 +278,13 @@ export class SolverClient {
     if (!this.problem) {
       this.problem = this.config.url
         ? `No solver answers at ${this.config.url}. Is the server running and the SSH tunnel open?`
-        : 'No solver is running on this computer (uv run serve.py).';
+        : 'No solver server is running on this computer (uv run serve.py).';
     }
-    this.base = null;
-    this.status = null;
+    // no server: compute in this browser
+    this.base = BROWSER;
+    this.status = BROWSER_STATUS;
     this.emit({ type: 'status' });
-    return null;
+    return this.status;
   }
 
   get busy() { return !!this.job; }
@@ -224,6 +294,10 @@ export class SolverClient {
 
   async api(path, body) {
     if (!this.base && !(await this.connect())) throw new Error(this.problem);
+    if (this.inBrowser) {
+      if (path === '/api/kp') return (await this.browser.call({ type: 'kp', body })).result;
+      throw new Error(`${path} is not available in the browser`);
+    }
     const r = await fetch(`${this.base}${path}`, {
       method: 'POST', headers: this.headers({ 'Content-Type': 'application/json' }), body: JSON.stringify(body),
     });
@@ -240,6 +314,10 @@ export class SolverClient {
   /** Download the Hamiltonian and overlap matrices of a finished job's bias point as a Blob (.npz). */
   async exportNpz(job, point) {
     if (!this.base && !(await this.connect())) throw new Error(this.problem);
+    if (this.inBrowser) {
+      const m = await this.browser.call({ type: 'export', job, point: point | 0 });
+      return new Blob([m.bytes], { type: 'application/octet-stream' });
+    }
     const r = await fetch(`${this.base}/api/jobs/${encodeURIComponent(job)}/export?point=${point | 0}`,
       { cache: 'no-store', headers: this.headers() });
     if (!r.ok) {
@@ -253,6 +331,7 @@ export class SolverClient {
   /** Submit a study; calls emit({type:'log'|'done'|'error'|'cancelled'}) as it runs. */
   async solve(body) {
     if (!this.base && !(await this.connect())) throw new Error(this.problem);
+    if (this.inBrowser) return this.solveInBrowser(body);
     const r = await fetch(`${this.base}/api/solve`, {
       method: 'POST', headers: this.headers({ 'Content-Type': 'application/json' }), body: JSON.stringify(body),
     });
@@ -291,8 +370,32 @@ export class SolverClient {
     setTimeout(() => this.poll(), 400);
   }
 
+  /** Solve in the Pyodide worker; the same events as a server job. */
+  solveInBrowser(body) {
+    const id = `browser-${++this.jobs}`;
+    const job = { id, browser: true, started: performance.now() };
+    this.job = job;
+    this.emit({ type: 'started', id });
+    this.browser.call({ type: 'solve', body, job: id }, (line) => this.emit({ type: 'log', lines: [line] }))
+      .then((m) => {
+        if (this.job !== job) return;
+        this.job = null;
+        this.emit({ type: 'done', id, base: BROWSER, result: m.result, seconds: (performance.now() - job.started) / 1000 });
+      })
+      .catch((err) => {
+        if (this.job !== job) return;
+        this.job = null;
+        this.emit(err.cancelled ? { type: 'cancelled' } : { type: 'error', error: err.message });
+      });
+    return id;
+  }
+
   async cancel() {
     if (!this.job) return;
+    if (this.job.browser) {
+      this.browser.stop();
+      return;
+    }
     try {
       await fetch(`${this.base}/api/jobs/${this.job.id}/cancel`, { method: 'POST', headers: this.headers({ 'Content-Type': 'application/json' }), body: '{}' });
     } catch { /* the poll loop reports a lost server */ }

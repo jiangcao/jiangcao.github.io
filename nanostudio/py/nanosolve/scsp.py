@@ -1,0 +1,737 @@
+"""Self-consistent Schrödinger-Poisson solution of a device cross-section.
+
+    result = simulate(model, materials, gate_voltage=0.5, carriers="electron")
+
+model is the app's model (dict, same as a .nano.json file); materials maps material ids to
+the app's records ({category, props, extra}) and may be omitted for built-in materials.
+
+Algorithm (predictor-corrector, Trellakis et al., J. Appl. Phys. 81, 7880 (1997)):
+  1. semiclassical (Fermi-Dirac, 3-D density of states) nonlinear Poisson for a start;
+  2. subbands and quantum densities n_q, p_q for the current potential phi_s;
+  3. nonlinear Poisson with n(phi) = n_q exp((phi - phi_s)/kT), p(phi) = p_q exp(-(phi - phi_s)/kT);
+  4. repeat 2-3 until phi changes by less than `tol`.
+Energies: vacuum-level scale, E_c = -chi - phi; the semiconductor Fermi level is 0 eV
+(grounded through source and drain), a gate at V_g has phi = V_g - work function.
+"""
+from __future__ import annotations
+
+import base64
+import math
+import time
+
+import numpy as np
+
+from .constants import CM3, HB2M, KB, Q_EPS0
+from .fermi import fd_half
+from .geometry import rasterise
+from .kp.params import BAND, ModelError, band_model, band_parameters, barrier_table, dos_mass
+from .kp.table import CONST, KPTable
+from .mesh import from_app, grid_mesh
+from .poisson import PoissonSolver, stiffness
+from .quantum import QuantumRegion
+from .xp import add_at, jnp
+
+BUILTIN = {  # category and props of the app's built-in materials (web/js/materials.js)
+    **{k: ("semiconductor", {"epsr": v["epsr"], "Eg": v["Eg"], "chi": v["chi"]}) for k, v in BAND.items()},
+    "SiO2": ("dielectric", {"epsr": 3.9, "Eg": 9.0, "chi": 0.95}),
+    "HfO2": ("dielectric", {"epsr": 25, "Eg": 5.8, "chi": 2.0}),
+    "Al2O3": ("dielectric", {"epsr": 9.0, "Eg": 8.8, "chi": 1.0}),
+    "Si3N4": ("dielectric", {"epsr": 7.5, "Eg": 5.1, "chi": 2.1}),
+    "TiN": ("conductor", {"wf": 4.6}), "W": ("conductor", {"wf": 4.55}),
+    "PolySi": ("conductor", {"epsr": 11.7, "wf": 4.05}), "Cu": ("conductor", {"wf": 4.65}),
+    "Al": ("conductor", {"wf": 4.28}), "Air": ("gas", {"epsr": 1.0}),
+}
+
+DEFAULTS = dict(
+    x=None,                    # cut position along the wire (nm); None: through the channel
+    h=None,                    # grid spacing (nm); None: chosen from the model and band models
+    temperature=300.0,
+    gate_voltage=0.0,
+    sweep=None,                # list of gate voltages: solved in order, each from the last
+    voltages=None,             # {part name: V} for metals at other voltages than the gate
+    carriers="electron",       # 'electron', 'hole' or 'both'
+    electron_model="effective_mass",   # 'effective_mass' or 'kane8'
+    hole_model="lk6",          # 'effective_mass', 'lk4', 'lk6' or 'kane8'
+    orientation=None,          # {'x': [1,1,0], 'z': [0,0,1]}: crystal directions of device x and z
+    states=None,               # subbands per valley (None: 8 for single-band, 16 for k.p)
+    penetration=0.0,           # nm of dielectric next to the semiconductor included in the quantum region
+    barrier_mass=0.5,          # effective mass in that dielectric (single-band models)
+    kp_tables=None,            # {material: {carrier: [table dicts]}}: edited k.p tables (crystal frame,
+                               #   E_v = 0) used instead of the ones built from the material parameters
+    tol=1e-4,                  # potential convergence (V)
+    max_iter=40,
+    maps=True,
+)
+
+
+class RequestError(ValueError):
+    """A solve request that is malformed or out of bounds (reported to the client, HTTP 400)."""
+
+
+MAX_PARTS = 500
+MAX_LOOP_POINTS = 2000
+MAX_UNKNOWNS = 600_000     # quantum unknowns (nodes x bands) per carrier type
+
+
+def _finite(v, lo, hi, what):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not lo <= v <= hi:
+        raise RequestError(f"{what} must be a number between {lo:g} and {hi:g}")
+    return float(v)
+
+
+def _opt(v, fn):
+    return None if v is None else fn(v)
+
+
+_SETTINGS = {
+    "x": lambda v: _opt(v, lambda u: _finite(u, -1e4, 1e4, "x")),
+    "h": lambda v: _opt(v, lambda u: _finite(u, 0.05, 2.0, "grid spacing h")),
+    "temperature": lambda v: _finite(v, 1.0, 1000.0, "temperature"),
+    "gate_voltage": lambda v: _finite(v, -20.0, 20.0, "gate voltage"),
+    "sweep": lambda v: _opt(v, _sweep),
+    "voltages": lambda v: _opt(v, _voltages),
+    "carriers": lambda v: _enum(v, ("electron", "hole", "both"), "carriers"),
+    "electron_model": lambda v: _enum(v, ("effective_mass", "kane8"), "electron_model"),
+    "hole_model": lambda v: _enum(v, ("effective_mass", "lk4", "lk6", "kane8"), "hole_model"),
+    "orientation": lambda v: _opt(v, _orientation),
+    "states": lambda v: _opt(v, lambda u: int(_finite(u, 1, 128, "states"))),
+    "penetration": lambda v: _finite(v, 0.0, 5.0, "penetration"),
+    "barrier_mass": lambda v: _finite(v, 0.01, 10.0, "barrier_mass"),
+    "tol": lambda v: _finite(v, 1e-7, 0.1, "tol"),
+    "max_iter": lambda v: int(_finite(v, 1, 200, "max_iter")),
+    "maps": lambda v: _enum(v, (True, False), "maps"),
+    "kp_tables": lambda v: _opt(v, _kp_tables),
+}
+
+MAX_KP_BANDS = 8
+MAX_KP_VALLEYS = 8
+
+
+def _kp_table(d, what):
+    """One edited k.p table: {re, im: [13][nb][nb], bands, carriers, degeneracy, name}."""
+    from .kp.table import NUM_K, KPTable
+
+    if not isinstance(d, dict):
+        raise RequestError(f"{what} must be a table record")
+    try:
+        re = np.asarray(d.get("re"), dtype=float)
+        im = np.asarray(d.get("im", np.zeros_like(re)), dtype=float)
+    except (TypeError, ValueError):
+        raise RequestError(f"{what}: re and im must be arrays of numbers") from None
+    if re.ndim != 3 or re.shape[0] != NUM_K or re.shape[1] != re.shape[2] or not 1 <= re.shape[1] <= MAX_KP_BANDS \
+            or im.shape != re.shape:
+        raise RequestError(f"{what}: re and im must have shape [13][nb][nb] with nb up to {MAX_KP_BANDS}")
+    if not (np.all(np.isfinite(re)) and np.all(np.isfinite(im))) or max(np.abs(re).max(), np.abs(im).max()) > 1e4:
+        raise RequestError(f"{what}: coefficients must be finite and at most 1e4")
+    nb = re.shape[1]
+    bands = d.get("bands") or [f"b{i}" for i in range(nb)]
+    if not isinstance(bands, list) or len(bands) != nb:
+        raise RequestError(f"{what}: bands must list {nb} labels")
+    t = KPTable((re + 1j * im).transpose(1, 2, 0), tuple(str(b)[:16] for b in bands),
+                _enum(d.get("carriers", "electron"), ("electron", "hole", "both"), f"{what} carriers"),
+                _finite(d.get("degeneracy", 1), 0.001, 48, f"{what} degeneracy"), str(d.get("name", ""))[:100])
+    try:
+        t.check(1e-6)
+    except ValueError:
+        raise RequestError(f"{what} is not Hermitian: C[const] and C[a] must be Hermitian and "
+                           "C[ba] the conjugate transpose of C[ab]") from None
+    return t.to_dict()
+
+
+def _kp_tables(v):
+    if not isinstance(v, dict) or len(v) > 50:
+        raise RequestError("kp_tables must map material ids to {carrier: [tables]}")
+    out = {}
+    for mid, per in v.items():
+        if not isinstance(per, dict) or set(per) - {"electron", "hole"}:
+            raise RequestError("kp_tables: each material maps 'electron' and/or 'hole' to a list of tables")
+        out[str(mid)[:40]] = {}
+        for carrier, tabs in per.items():
+            if not isinstance(tabs, list) or not 1 <= len(tabs) <= MAX_KP_VALLEYS:
+                raise RequestError(f"kp_tables: 1 to {MAX_KP_VALLEYS} tables (valleys) per carrier")
+            clean = [_kp_table(t, f"k.p table {str(mid)[:40]} {carrier} {i + 1}") for i, t in enumerate(tabs)]
+            if len({len(t["bands"]) for t in clean}) > 1:
+                raise RequestError(f"kp_tables: the valleys of {str(mid)[:40]} need the same number of bands")
+            out[str(mid)[:40]][carrier] = clean
+    return out
+
+
+def _enum(v, options, what):
+    if v not in options or isinstance(v, bool) != isinstance(options[0], bool):
+        raise RequestError(f"{what} must be one of {', '.join(map(str, options))}")
+    return v
+
+
+def _sweep(v):
+    if not isinstance(v, list) or not 1 <= len(v) <= 101:
+        raise RequestError("sweep must be a list of 1 to 101 gate voltages")
+    return [_finite(u, -20.0, 20.0, "sweep voltage") for u in v]
+
+
+def _voltages(v):
+    if not isinstance(v, dict) or len(v) > 100:
+        raise RequestError("voltages must map part names to voltages")
+    return {str(k)[:100]: _finite(u, -20.0, 20.0, f"voltage of {str(k)[:40]}") for k, u in v.items()}
+
+
+def _orientation(v):
+    if not isinstance(v, dict) or set(v) - {"x", "z"}:
+        raise RequestError("orientation must be {x: [h, k, l], z: [h, k, l]}")
+    out = {}
+    for k, d in v.items():
+        if not isinstance(d, list) or len(d) != 3:
+            raise RequestError("orientation directions need three numbers")
+        out[k] = [_finite(u, -100, 100, "orientation") for u in d]
+        if not any(out[k]):
+            raise RequestError("orientation directions must not be zero")
+    return out
+
+
+def _check_loop(loop, what):
+    if not isinstance(loop, list) or not 3 <= len(loop) <= MAX_LOOP_POINTS:
+        raise RequestError(f"{what} needs 3 to {MAX_LOOP_POINTS} points")
+    for pt in loop:
+        if not isinstance(pt, list) or not 2 <= len(pt) <= 3:
+            raise RequestError(f"{what}: every point is [a, b] or [a, b, r]")
+        for u in pt:
+            _finite(u, -1e4, 1e4, what)
+
+
+def validate_request(body):
+    """Check a /api/solve request ({model, materials, settings}) and return a clean copy.
+
+    Bounds every size and setting so that no request can make the server misbehave; the
+    physics checks (materials, geometry) happen later and are reported as solver errors."""
+    if set(body) - {"model", "materials", "settings", "mesh"}:
+        raise RequestError("a request has only model, materials, settings and mesh")
+    model = body.get("model")
+    if not isinstance(model, dict) or not isinstance(model.get("parts"), list):
+        raise RequestError("send {model, materials, settings}")
+    parts = model["parts"]
+    if not 1 <= len(parts) <= MAX_PARTS:
+        raise RequestError(f"a model has 1 to {MAX_PARTS} parts")
+    from .geometry import FRAMES
+
+    clean_parts = []
+    for p in parts:
+        if not isinstance(p, dict) or not isinstance(p.get("params"), dict):
+            raise RequestError("every part needs type and params")
+        t = p.get("type")
+        if t not in ("block", "cylinder", "tube", "wrap", "frame", "profile"):
+            raise RequestError(f"unknown part type {str(t)[:40]!r}")
+        params = {}
+        for k, v in p["params"].items():
+            if k == "axis":
+                params[k] = _enum(v, tuple(FRAMES), "axis")
+            elif k == "outer" and t == "profile":
+                _check_loop(v, "profile outline")
+                params[k] = v
+            elif k == "holes" and t == "profile":
+                if not isinstance(v, list) or len(v) > 100:
+                    raise RequestError("profile holes must be a list of loops")
+                for loop in v:
+                    _check_loop(loop, "profile hole")
+                params[k] = v
+            else:
+                params[str(k)[:20]] = _finite(v, -1e5, 1e5, f"parameter {str(k)[:20]}")
+        dop = p.get("doping")
+        if dop is not None:
+            if not isinstance(dop, dict):
+                raise RequestError("doping must be {type, conc}")
+            dop = {"type": _enum(dop.get("type"), ("n", "p", "i"), "doping type"),
+                   "conc": _finite(dop.get("conc", 0), 0, 1e23, "doping concentration")}
+        mat = p.get("material")
+        if not isinstance(mat, str) or not 0 < len(mat) <= 40:
+            raise RequestError("every part needs a material id")
+        clean_parts.append({"id": str(p.get("id", ""))[:40], "name": str(p.get("name", t))[:100], "type": t, "params": params,
+                            "material": mat, "doping": dop, "visible": p.get("visible", True) is not False})
+    clean_model = {"parts": clean_parts}
+    clean_mats = _clean_materials(body.get("materials") or {})
+    settings = body.get("settings") or {}
+    if not isinstance(settings, dict):
+        raise RequestError("settings must be a record")
+    unknown = set(settings) - set(_SETTINGS)
+    if unknown:
+        raise RequestError(f"unknown settings: {', '.join(sorted(map(str, unknown)))[:200]}")
+    clean_settings = {k: _SETTINGS[k](v) for k, v in settings.items()}
+    out = {"model": clean_model, "materials": clean_mats, "settings": clean_settings}
+    if body.get("mesh") is not None:
+        out["mesh"] = _mesh(body["mesh"], len(clean_parts))
+    return out
+
+
+def _clean_materials(materials):
+    if not isinstance(materials, dict) or len(materials) > 500:
+        raise RequestError("materials must map ids to records")
+    clean_mats = {}
+    for mid, rec in materials.items():
+        if not isinstance(rec, dict):
+            raise RequestError("every material is a record")
+        props = rec.get("props") or {}
+        extra = rec.get("extra") or {}
+        if not isinstance(props, dict) or not isinstance(extra, dict) or len(props) > 100 or len(extra) > 200:
+            raise RequestError(f"material {str(mid)[:40]}: props and extra must be records")
+        clean_props = {str(k)[:40]: _finite(v, -1e30, 1e30, f"{str(mid)[:40]} {str(k)[:40]}")
+                       for k, v in props.items() if v is not None}
+        clean_extra = {}
+        for k, v in extra.items():
+            val = v.get("value") if isinstance(v, dict) else v
+            if isinstance(val, str):
+                clean_extra[str(k)[:40]] = {"value": val[:40]}
+            elif val is not None:
+                clean_extra[str(k)[:40]] = {"value": _finite(val, -1e30, 1e30, f"{str(mid)[:40]} {str(k)[:40]}")}
+        clean_mats[str(mid)[:40]] = {"id": str(mid)[:40],
+                                     "category": _enum(rec.get("category"), ("semiconductor", "dielectric", "conductor", "gas"), "category"),
+                                     "props": clean_props, "extra": clean_extra}
+    return clean_mats
+
+
+def kp_defaults(body):
+    """/api/kp: the k.p tables the solver builds from the material parameters.
+
+    body: {materials: {id: record}, ids: [material ids], models: {"electron": model, "hole": model}}.
+    Returns {id: {carrier: {model, tables: [table dicts]} | {model, error}}}, crystal frame, E_v = 0."""
+    if not isinstance(body, dict) or set(body) - {"materials", "ids", "models"}:
+        raise RequestError("send {materials, ids, models}")
+    mats = _clean_materials(body.get("materials") or {})
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 50:
+        raise RequestError("ids must list 1 to 50 material ids")
+    models = body.get("models")
+    if not isinstance(models, dict) or not models or set(models) - {"electron", "hole"}:
+        raise RequestError("models must map 'electron' and/or 'hole' to a band model")
+    models = {c: _SETTINGS[f"{c}_model"](m) for c, m in models.items()}
+    out = {}
+    for mid in ids:
+        mid = str(mid)[:40]
+        try:
+            rec = _material_records({"parts": [{"material": mid}]}, mats)[mid]
+            params = band_parameters(mid, rec)
+        except ModelError as e:
+            out[mid] = {c: {"model": m, "error": str(e)} for c, m in models.items()}
+            continue
+        out[mid] = {}
+        for c, m in models.items():
+            try:
+                tabs = band_model(mid, c, m, params)
+                out[mid][c] = {"model": m, "tables": [{**t.to_dict(), "info": t.info} for t in tabs]}
+            except ModelError as e:
+                out[mid][c] = {"model": m, "error": str(e)}
+    return _clean(out)
+
+
+MAX_MESH_VERTICES = 400_000
+
+
+def _mesh(m, nparts):
+    """The app's cut mesh: {x0, pts: [y, z, ...], tris: [i, j, k, ...], part: [...], parts: [ids]}."""
+    if not isinstance(m, dict):
+        raise RequestError("mesh must be a record")
+    try:
+        pts = np.asarray(m.get("pts"), dtype=float)
+        tris = np.asarray(m.get("tris"), dtype=float)
+        part = np.asarray(m.get("part"), dtype=float)
+    except (TypeError, ValueError):
+        raise RequestError("mesh arrays must hold numbers") from None
+    if pts.ndim != 1 or tris.ndim != 1 or part.ndim != 1 or pts.size % 2 or tris.size % 3:
+        raise RequestError("mesh: pts is [y, z, ...], tris is [i, j, k, ...]")
+    nv, nt = pts.size // 2, tris.size // 3
+    if not (3 <= nv <= MAX_MESH_VERTICES and 1 <= nt <= 3 * MAX_MESH_VERTICES and part.size == nt):
+        raise RequestError("mesh is empty, too large or inconsistent")
+    if not np.all(np.isfinite(pts)) or np.abs(pts).max() > 1e5:
+        raise RequestError("mesh coordinates must be finite and within 1e5 nm")
+    if np.any(tris != np.round(tris)) or tris.min() < 0 or tris.max() >= nv:
+        raise RequestError("mesh triangles must index its vertices")
+    if np.any(part != np.round(part)) or part.min() < -1:
+        raise RequestError("mesh part labels must be integers")
+    parts = m.get("parts")
+    if not isinstance(parts, list) or len(parts) > nparts or part.max() >= len(parts):
+        raise RequestError("mesh parts must list the ids of the parts it labels")
+    clean = {"x0": _finite(m.get("x0"), -1e5, 1e5, "mesh x0"), "pts": pts, "tris": tris.astype(np.int64),
+             "part": part.astype(np.int64), "parts": [str(i)[:40] for i in parts]}
+    for k in ("qmin", "h", "hq"):
+        if isinstance(m.get(k), (int, float)) and not isinstance(m.get(k), bool) and math.isfinite(m[k]):
+            clean[k] = float(m[k])
+    return clean
+
+
+def _material_records(model, materials):
+    recs = {}
+    used = {p["material"] for p in model["parts"]}
+    custom = {m["id"]: m for m in model.get("materials", []) or []}
+    for mid in used:
+        rec = (materials or {}).get(mid) or custom.get(mid)
+        if rec is None and mid in BUILTIN:
+            cat, props = BUILTIN[mid]
+            rec = {"id": mid, "category": cat, "props": dict(props), "extra": {}}
+        if rec is None:
+            raise ModelError(f"unknown material {mid!r}: send its properties with the request")
+        recs[mid] = rec
+    return recs
+
+
+def _rotation(orientation):
+    if not orientation:
+        return None
+    x = np.asarray(orientation.get("x", (1, 0, 0)), float)
+    z = np.asarray(orientation.get("z", (0, 0, 1)), float)
+    x, z = x / np.linalg.norm(x), z / np.linalg.norm(z)
+    if abs(x @ z) > 1e-6:
+        raise ModelError("the transport (x) and vertical (z) crystal directions must be perpendicular")
+    y = np.cross(z, x)
+    return np.array([x, y, z])
+
+
+def _b64(a):
+    a = np.asarray(a, np.float32)
+    return {"shape": list(a.shape), "f32": base64.b64encode(np.ascontiguousarray(a).tobytes()).decode()}
+
+
+class Device:
+    """A cross-section ready to solve: mesh, materials, electrostatics and quantum regions."""
+
+    def __init__(self, model, materials=None, mesh=None, **settings):
+        s = {**DEFAULTS, **{k: v for k, v in settings.items() if v is not None}}
+        self.settings = s
+        recs = _material_records(model, materials)
+        if s["carriers"] not in ("electron", "hole", "both"):
+            raise ModelError("carriers must be 'electron', 'hole' or 'both'")
+        if mesh is not None:
+            M = from_app(mesh, model)                      # the app's cut mesh (Mesh 1 settings)
+        else:
+            kp = (s["carriers"] in ("electron", "both") and s["electron_model"] != "effective_mass") or \
+                 (s["carriers"] in ("hole", "both") and s["hole_model"] != "effective_mass")
+            M = grid_mesh(rasterise(model, s["x"], s["h"] or (0.3 if kp else 0.2)))   # plain Python use
+        self.mesh = M
+        self.kT = KB * s["temperature"]
+        mats = M.materials
+        missing = [m for m in mats if m not in recs]
+        if missing:
+            raise ModelError(f"unknown material {missing[0]!r}: send its properties with the request")
+        cat = np.array([recs[m].get("category", "dielectric") for m in mats] + ["gas"])
+        tm = np.where(M.tri_mat >= 0, M.tri_mat, len(mats))
+        tri_cat = cat[tm]
+        semi = tri_cat == "semiconductor"
+        if not semi.any():
+            raise ModelError(f"no semiconductor in the cross-section at x = {M.x0:g} nm")
+
+        # ---------------- electrostatics: P1 / control-volume Poisson on the mesh
+        eps = np.array([float((recs[m].get("props") or {}).get("epsr") or (1.0 if cat[i] == "gas" else 10.0))
+                        for i, m in enumerate(mats)] + [1.0])
+        fixed = np.zeros(M.n, bool)
+        self.electrodes = []
+        volts = s["voltages"] or {}
+        for k, part in enumerate(M.parts):
+            if recs[part["material"]].get("category") != "conductor":
+                continue
+            tri = M.tri_part == k
+            if not tri.any():
+                continue
+            nodes = M.touches(tri) & ~fixed
+            wf = (recs[part["material"]].get("props") or {}).get("wf")
+            if wf is None:
+                raise ModelError(f"metal {part['material']!r} has no work function")
+            self.electrodes.append(dict(name=part["name"], nodes=nodes, wf=float(wf),
+                                        gate=part["name"] not in volts, fixed_v=volts.get(part["name"])))
+            fixed |= nodes
+        self.fixed = fixed
+        self.poisson = PoissonSolver(stiffness(M, eps[tm]), fixed)
+
+        # vertex properties of the semiconductor (control-area averages over semiconductor triangles)
+        vs = M.node_sum(semi.astype(float))                 # semiconductor area per vertex (nm^2)
+        self.vsemi = vs
+        semis = [m for m in mats if recs[m].get("category") == "semiconductor"]
+        params = {m: band_parameters(m, recs[m]) for m in semis}
+        self.params = params
+
+        def semi_avg(key, fn=None):
+            val = np.zeros(len(mats) + 1)
+            for i, m in enumerate(mats):
+                if m in params:
+                    val[i] = fn(params[m]) if fn else params[m].get(key, 0.0)
+            v = M.node_sum(val[tm], semi)
+            return np.divide(v, vs, out=np.zeros_like(v), where=vs > 0)
+        self.chi = semi_avg("chi")
+        self.Eg = semi_avg("Eg")
+        kT = self.kT
+        Nc = lambda p: 2 * (dos_mass(p, "electron") * kT / (4 * math.pi * HB2M)) ** 1.5  # noqa: E731
+        Nv = lambda p: 2 * (dos_mass(p, "hole") * kT / (4 * math.pi * HB2M)) ** 1.5  # noqa: E731
+        self.Nc = semi_avg(None, Nc)
+        self.Nv = semi_avg(None, Nv)
+        self.dop = M.node_sum(np.where(semi, M.tri_doping, 0.0) * CM3)     # net donors per vertex (1/nm)
+
+        # ---------------- quantum regions
+        R = _rotation(s["orientation"])
+        qtri = semi.copy()
+        pen = float(s["penetration"] or 0)
+        if pen > 0:
+            from scipy.spatial import cKDTree
+
+            centroids = M.pts[M.tris].mean(axis=1)
+            dist, _ = cKDTree(M.pts[M.touches(semi)]).query(centroids)
+            qtri |= (tri_cat == "dielectric") & (dist <= pen)
+        self.regions = {}
+        carriers = ["electron", "hole"] if s["carriers"] == "both" else [s["carriers"]]
+        edited = s["kp_tables"] or {}
+        self.edited = {}
+
+        def tables_for(m, carrier, model_name):
+            """The material's k.p tables (crystal frame, E_v = 0): edited ones if given."""
+            given = (edited.get(m) or {}).get(carrier)
+            if given:
+                self.edited.setdefault(carrier, []).append(m)
+                return [KPTable.from_dict(d).check(1e-6) for d in given]
+            return band_model(m, carrier, model_name, params[m])
+
+        for carrier in carriers:
+            model_name = s["electron_model"] if carrier == "electron" else s["hole_model"]
+            per_mat = {}
+            for i, m in enumerate(mats):
+                if m in params:
+                    tabs = tables_for(m, carrier, model_name)
+                    if R is not None:
+                        tabs = [t.rotate_k(R) for t in tabs]
+                    Ev = -params[m]["chi"] - params[m]["Eg"]
+                    per_mat[i] = [t.shifted(Ev) for t in tabs]
+            first = next(iter(per_mat.values()))
+            for i, tabs in per_mat.items():
+                if len(tabs) != len(first) or tabs[0].nb != first[0].nb:
+                    raise ModelError("the semiconductors in this cross-section have different band "
+                                     "structures (valleys or bands); use one semiconductor or a k.p model")
+            host_m = mats[next(iter(per_mat))]
+            for i, m in enumerate(mats):
+                if cat[i] == "dielectric" and (qtri & (M.tri_mat == i)).any():
+                    pr = recs[m].get("props") or {}
+                    if pr.get("chi") is None or pr.get("Eg") is None:
+                        raise ModelError(f"dielectric {m} needs a band gap and electron affinity for penetration")
+                    Ev_b = -pr["chi"] - pr["Eg"]
+                    Ev_h = -params[host_m]["chi"] - params[host_m]["Eg"]
+                    base = tables_for(host_m, carrier, model_name)
+                    if R is not None:
+                        base = [t.rotate_k(R) for t in base]
+                    per_mat[i] = [barrier_table(t, params[host_m]["Eg"], pr["Eg"], Ev_b - Ev_h,
+                                                s["barrier_mass"]).shifted(Ev_h) for t in base]
+            tri_table = np.full(M.m, -1)
+            order = sorted(per_mat)
+            for j, i in enumerate(order):
+                tri_table[(M.tri_mat == i) & qtri] = j
+            nval = len(first)
+            valley_tables = [[per_mat[i][v] for i in order] for v in range(nval)]
+            side = 1 if carrier == "electron" else -1
+            reg = QuantumRegion(carrier, valley_tables, tri_table, M, side)
+            # band edge of each valley (absolute, flat band): min conduction / max valence diagonal
+            edges = []
+            for v in range(nval):
+                vals = []
+                for i in order:
+                    if cat[i] != "semiconductor":
+                        continue
+                    d = np.real(np.diag(per_mat[i][v].coeff[:, :, CONST]))
+                    Evm = -params[mats[i]]["chi"] - params[mats[i]]["Eg"]
+                    if side > 0:
+                        vals.append(d[d > Evm + params[mats[i]]["Eg"] / 2].min())
+                    else:
+                        vals.append(d[d < Evm + params[mats[i]]["Eg"] / 2].max())
+                edges.append(min(vals) if side > 0 else max(vals))
+            reg.edges = edges
+            reg.model = model_name
+            self.regions[carrier] = reg
+        self.carriers = carriers
+        for c, reg in self.regions.items():
+            if reg.size > MAX_UNKNOWNS:
+                raise ModelError(f"the {c} problem would have {reg.size:,} unknowns (limit {MAX_UNKNOWNS:,}); "
+                                 "use a coarser mesh in the semiconductor")
+        nst = s["states"]
+        self.nev = {c: int(nst or (8 if self.regions[c].valleys[0]["D"].nb == 1 else 16)) for c in carriers}
+        self.phi = None
+
+    # ------------------------------------------------------------ pieces of the loop
+
+    def _fixed_values(self, Vg):
+        vals = np.zeros(self.mesh.n)
+        for e in self.electrodes:
+            V = Vg if e["gate"] else float(e["fixed_v"])
+            vals[e["nodes"]] = V - e["wf"]
+        return vals[self.poisson.fix]
+
+    def _semiclassical_charge(self):
+        free = self.poisson.free
+        sel = self.vsemi[free] > 0
+        idx = free[sel]
+        chi, Eg = self.chi[idx], self.Eg[idx]
+        vol = self.vsemi[idx]
+        Nc, Nv = self.Nc[idx], self.Nv[idx]
+        dop = jnp.asarray(self.dop[free])
+        kT = self.kT
+        use_n = "electron" in self.carriers
+        use_p = "hole" in self.carriers
+        pos = jnp.asarray(np.flatnonzero(sel))
+
+        def charge(phi):
+            ph = phi[pos]
+            Ec = -chi - ph
+            Ev = Ec - Eg
+            n = Nc * fd_half(-Ec / kT) * vol if use_n else 0.0
+            p = Nv * fd_half(Ev / kT) * vol if use_p else 0.0
+            return add_at(dop, pos, p - n)
+        return charge
+
+    def _quantum_charge(self, phi_s, nq, pq):
+        free = self.poisson.free
+        dop = jnp.asarray(self.dop[free])
+        n0 = jnp.asarray(nq[free])
+        p0 = jnp.asarray(pq[free])
+        ps = jnp.asarray(phi_s[free])
+        kT = self.kT
+
+        def charge(phi):
+            u = jnp.clip((phi - ps) / kT, -40, 40)
+            return dop + p0 * jnp.exp(-u) - n0 * jnp.exp(u)
+        return charge
+
+    def _quantum(self, phi):
+        dens = {}
+        bands = {}
+        for c, reg in self.regions.items():
+            V = -phi[reg.nodes]                              # electron potential energy (eV)
+            res = reg.solve(V, self.kT, self.nev[c], reg.edges)
+            full = np.zeros(phi.size)
+            full[reg.nodes] = res["density"]
+            dens[c] = full
+            bands[c] = res
+        return dens, bands
+
+    # ------------------------------------------------------------ main loop
+
+    def solve(self, Vg=0.0, progress=None):
+        say = progress or (lambda msg, **kw: None)
+        t0 = time.time()
+        fixed_vals = self._fixed_values(Vg)
+        if self.phi is None:
+            # start from the flat-band potential, then semiclassical
+            on = self.vsemi > 0
+            phi = np.full(self.mesh.n, -float(np.mean(self.chi[on] + self.Eg[on] / 2)))
+            phi, it, dx = self.poisson.solve(phi, fixed_vals, self._semiclassical_charge())
+            say(f"semiclassical start: {it} Newton steps", stage="start")
+        else:
+            phi = self.phi.copy()
+        history = []
+        converged = False
+        for k in range(1, self.settings["max_iter"] + 1):
+            dens, bands = self._quantum(phi)
+            nq = dens.get("electron", np.zeros_like(phi))
+            pq = dens.get("hole", np.zeros_like(phi))
+            new, it, _ = self.poisson.solve(phi, fixed_vals, self._quantum_charge(phi, nq, pq))
+            dphi = float(np.abs(new - phi).max())
+            history.append(dphi)
+            refac = sum(v["refactored"] for b in bands.values() for v in b["valleys"])
+            say(f"iteration {k}: max |Δφ| = {dphi:.2e} V  ({it} Newton steps, {refac} new factorisations)",
+                stage="iterate", iteration=k, dphi=dphi)
+            phi = new
+            if dphi < self.settings["tol"]:
+                converged = True
+                break
+        # final subbands for the converged potential
+        dens, bands = self._quantum(phi)
+        self.phi = phi
+        return self._result(Vg, phi, dens, bands, history, converged, time.time() - t0)
+
+    def _result(self, Vg, phi, dens, bands, history, converged, seconds):
+        out = dict(gate_voltage=Vg, converged=converged, iterations=len(history), history=history,
+                   seconds=round(seconds, 2))
+        line = {c: float(dens[c].sum()) for c in self.carriers}      # carriers per nm of wire
+        out["line_density"] = line
+        out["line_charge"] = (line.get("hole", 0.0) - line.get("electron", 0.0)) * 1.602176634e-19 * 1e9  # C/m
+        subbands = {}
+        for c, b in bands.items():
+            reg = self.regions[c]
+            vs = []
+            for v in b["valleys"]:
+                prob = v.pop("prob")
+                v["wavefunctions"] = []
+                if self.settings["maps"]:
+                    for n in range(prob.shape[1]):
+                        full = np.zeros(phi.size)
+                        full[reg.nodes] = prob[:, n] / reg.volume       # probability density (1/nm^2)
+                        v["wavefunctions"].append(_b64(full))
+                vs.append(v)
+            subbands[c] = dict(model=reg.model, valleys=vs, coverage_kT=b["coverage_kT"])
+        out["subbands"] = subbands
+        if self.settings["maps"]:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                semi = self.vsemi > 0
+                Ec = np.where(semi, -self.chi - phi, np.nan)
+                maps = dict(potential=_b64(phi), Ec=_b64(Ec), Ev=_b64(Ec - self.Eg))
+                for c in self.carriers:
+                    # carriers per vertex / semiconductor control area -> cm^-3
+                    maps[f"{c}_density"] = _b64(np.where(semi, dens[c] / np.where(semi, self.vsemi, 1) / CM3, 0.0))
+            out["maps"] = maps
+        return out
+
+    def describe(self):
+        M = self.mesh
+        return dict(
+            mesh=M.to_dict(), x=M.x0, materials=M.materials, parts=[p["name"] for p in M.parts],
+            vertices=M.n, triangles=M.m,
+            electrodes=[e["name"] for e in self.electrodes],
+            unknowns={c: r.size for c, r in self.regions.items()},
+            models={c: [v["name"] for v in r.valleys] for c, r in self.regions.items()},
+            edited_kp={c: sorted(set(m)) for c, m in self.edited.items()},
+            temperature=self.settings["temperature"], kT=self.kT,
+        )
+
+
+def simulate(model, materials=None, progress=None, mesh=None, keep=None, **settings):
+    """Solve a cross-section (or a gate-voltage sweep) and return a JSON-ready dict.
+
+    mesh: the app's triangle mesh of the cut ({x0, pts, tris, part, parts}); without it the
+    cut is rasterised with spacing `h` and triangulated (for plain Python use).
+    keep: optional dict; receives keep["export"], what nanosolve.export needs to write the
+    Hamiltonian and overlap matrices of every bias point."""
+    dev = Device(model, materials, mesh=mesh, **settings)
+    s = dev.settings
+    sweep = s["sweep"] if s["sweep"] else [s["gate_voltage"]]
+    say = progress or (lambda msg, **kw: None)
+    M = dev.mesh
+    say(f"{'mesh' if M.source == 'app' else 'grid'} of the cut at x = {M.x0:g} nm: {M.n:,} vertices, {M.m:,} triangles; "
+        + ", ".join(f"{c}: {r.size:,} unknowns" for c, r in dev.regions.items()), stage="setup")
+    points = []
+    phis = []
+    for i, Vg in enumerate(sweep):
+        say(f"V_g = {Vg:g} V ({i + 1}/{len(sweep)})", stage="bias", index=i)
+        r = dev.solve(float(Vg), progress)
+        phis.append(dev.phi.copy())
+        if len(sweep) > 1 and i < len(sweep) - 1 and len(sweep) > 6:
+            r.pop("maps", None)
+            for c in r["subbands"].values():
+                for v in c["valleys"]:
+                    v["wavefunctions"] = []
+        points.append(r)
+    if keep is not None:
+        from .export import snapshot
+
+        keep["export"] = snapshot(dev, phis, sweep)
+    out = dict(device=dev.describe(), points=points,
+               settings={k: v for k, v in s.items() if k != "kp_tables"})
+    if len(points) > 1:
+        V = np.array([p["gate_voltage"] for p in points])
+        Qc = np.array([p["line_charge"] for p in points])   # C/m
+        # gate capacitance per length: |dQ/dV| in F/m; 1 aF/nm = 1e-9 F/m
+        out["cv"] = dict(V=V.tolist(), Q=Qc.tolist(), C=(np.abs(np.gradient(Qc, V)) * 1e9).tolist(),
+                         Q_unit="C/m", C_unit="aF/nm")
+    return _clean(out)
+
+
+def _clean(o):
+    """JSON-safe copy: NaN / inf -> None, NumPy scalars -> Python numbers."""
+    if isinstance(o, dict):
+        return {k: _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if isinstance(o, np.ndarray):
+        return _clean(o.tolist())
+    if isinstance(o, (float, np.floating)):
+        return float(o) if math.isfinite(o) else None
+    if isinstance(o, np.integer):
+        return int(o)
+    return o
