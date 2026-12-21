@@ -2,8 +2,9 @@
 
 k.p and effective-mass Hamiltonians built from material parameters (the universal 13-term
 coefficient table of KP_schroedinger), discretised by finite volumes on the device cross-section,
-solved self-consistently with Poisson's equation. NumPy/SciPy for sparse algebra, JAX for
-dense batched math and autodiff.
+solved self-consistently with Poisson's equation. NumPy/SciPy throughout (sparse LU and
+shift-invert Krylov eigensolvers, LAPACK subset eigensolves), so the same code runs on a
+server and in the browser (Pyodide).
 
     from nanosolve import simulate
     result = simulate(model_dict, gate_voltage=0.5, carriers="electron")
@@ -17,10 +18,10 @@ from .scsp import DEFAULTS, Device, simulate  # noqa: E402,F401
 
 
 def capabilities():
-    from .xp import BACKEND, jax
+    from .xp import BACKEND
 
     return {
-        "jax": jax.__version__ or "none",
+        "jax": "not used",
         "backend": BACKEND,
         "carriers": ["electron", "hole", "both"],
         "electron_models": ["effective_mass", "kane8"],

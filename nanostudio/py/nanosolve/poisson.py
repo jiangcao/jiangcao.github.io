@@ -9,8 +9,8 @@ piecewise-constant eps this is the P1 stiffness matrix, eps A grad phi_i . grad 
 Vertices touching a metal are Dirichlet vertices (phi = V_gate - work function); the outer
 boundary is a zero-flux (Neumann) boundary. Charges are lumped on the control volumes.
 
-The charge is any JAX function of phi on the free nodes; Newton's method gets its derivative
-by forward-mode autodiff (one jvp, since the charge at a node depends only on phi there).
+The charge model maps phi on the free nodes to (charge, d charge / d phi): the charge at a node
+depends only on phi there, so the Jacobian of the charge is diagonal and given in closed form.
 """
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as sla
 
 from .constants import Q_EPS0
-from .xp import jax, jnp
 
 
 def stiffness(mesh, eps_tri):
@@ -63,17 +62,15 @@ class PoissonSolver:
 
     def solve(self, phi, phi_fixed, charge, tol=1e-7, max_iter=60, max_step=0.5):
         """Newton iterations. phi: initial full-grid potential; phi_fixed: values at Dirichlet nodes;
-        charge(phi_free) -> net positive charge per node (carriers per nm, JAX function).
+        charge(phi_free) -> (net positive charge per node (carriers per nm), its derivative d/dphi).
         Returns (phi, iterations, last update)."""
         phi = np.array(phi, float).ravel()
         phi[self.fix] = phi_fixed
         b = self.Lfd @ phi_fixed
         x = phi[self.free]
-        one = jnp.ones_like(jnp.asarray(x))
         dx = np.inf
         for it in range(1, max_iter + 1):
-            Qn, dQ = jax.jvp(charge, (jnp.asarray(x),), (one,))
-            Qn, dQ = np.asarray(Qn), np.asarray(dQ)
+            Qn, dQ = charge(x)
             F = self.Lff @ x + b - Q_EPS0 * Qn
             d = -Q_EPS0 * dQ
             step = self._linear_solve(d, -F)

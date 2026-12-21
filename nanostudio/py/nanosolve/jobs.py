@@ -119,7 +119,7 @@ class Jobs:
                 traceback.print_exc()        # server side only: no paths or internals to the client
 
     def _warm_up(self):
-        """Compile the JAX kernels once, so the first real solve does not pay for it."""
+        """Import and run the numerical kernels once, so the first real solve does not pay for it."""
         try:
             from .fermi import fd_half, fd_minus_half
             from .kp.models import kane8

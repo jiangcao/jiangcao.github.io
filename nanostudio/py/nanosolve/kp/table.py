@@ -22,7 +22,6 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from ..xp import jax, jnp
 
 TERMS = ("const", "x", "y", "z", "xy", "xz", "yz", "xx", "yy", "zz", "yx", "zx", "zy")
 NUM_K = 13
@@ -126,12 +125,12 @@ class KPTable:
 
     def hamiltonian(self, k):
         """Bulk Hamiltonian at one k (1/nm), a dense nb x nb matrix (NumPy)."""
-        return np.asarray(_bulk_h(jnp.asarray(self.coeff), jnp.asarray(k, dtype=float)))
+        return _bulk_h(self.coeff, np.asarray(k, dtype=float)[None])[0]
 
     def bands_at(self, kpts):
-        """Bulk band energies (eV) at many k-points: array (nk, nb), all k at once with JAX."""
-        k = jnp.atleast_2d(jnp.asarray(kpts, dtype=float))
-        return np.asarray(_bulk_bands(jnp.asarray(self.coeff), k))
+        """Bulk band energies (eV) at many k-points: array (nk, nb), all k at once (batched LAPACK)."""
+        k = np.atleast_2d(np.asarray(kpts, dtype=float))
+        return np.linalg.eigvalsh(_bulk_h(self.coeff, k))
 
     def masses(self, direction, dk=1e-3):
         """Band curvature masses (units of m0) at Gamma along a direction, from finite differences."""
@@ -189,15 +188,13 @@ class KPTable:
 
 
 def _bulk_h(c, k):
-    h = c[:, :, CONST]
+    """H(k) for k-points k (nk, 3): array (nk, nb, nb)."""
+    h = np.broadcast_to(c[:, :, CONST], (len(k),) + c.shape[:2]).astype(complex)
     for a in range(3):
-        h = h + c[:, :, LINEAR[a]] * k[a]
+        h = h + c[None, :, :, LINEAR[a]] * k[:, a, None, None]
         for b in range(3):
-            h = h + c[:, :, QUAD[a][b]] * (k[a] * k[b])
+            h = h + c[None, :, :, QUAD[a][b]] * (k[:, a] * k[:, b])[:, None, None]
     return h
-
-
-_bulk_bands = jax.jit(jax.vmap(lambda c, k: jnp.linalg.eigvalsh(_bulk_h(c, k)), in_axes=(None, 0)))
 
 
 def empty(nb):

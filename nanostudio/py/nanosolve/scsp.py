@@ -20,16 +20,16 @@ import math
 import time
 
 import numpy as np
+from scipy.special import expit
 
 from .constants import CM3, HB2M, KB, Q_EPS0
-from .fermi import fd_half
+from .fermi import fd_half_and_derivative
 from .geometry import rasterise
 from .kp.params import BAND, ModelError, band_model, band_parameters, barrier_table, dos_mass
 from .kp.table import CONST, KPTable
 from .mesh import from_app, grid_mesh
 from .poisson import PoissonSolver, stiffness
 from .quantum import QuantumRegion
-from .xp import add_at, jnp
 
 BUILTIN = {  # category and props of the app's built-in materials (web/js/materials.js)
     **{k: ("semiconductor", {"epsr": v["epsr"], "Eg": v["Eg"], "chi": v["chi"]}) for k, v in BAND.items()},
@@ -58,7 +58,7 @@ DEFAULTS = dict(
     barrier_mass=0.5,          # effective mass in that dielectric (single-band models)
     kp_tables=None,            # {material: {carrier: [table dicts]}}: edited k.p tables (crystal frame,
                                #   E_v = 0) used instead of the ones built from the material parameters
-    tol=1e-4,                  # potential convergence (V)
+    tol=2e-5,                  # potential convergence (V): largest update of the last iteration
     max_iter=40,
     maps=True,
 )
@@ -544,6 +544,7 @@ class Device:
         nst = s["states"]
         self.nev = {c: int(nst or (8 if self.regions[c].valleys[0]["D"].nb == 1 else 16)) for c in carriers}
         self.phi = None
+        self.solved = []          # the last (V_g, phi) solutions, for extrapolating a sweep
 
     # ------------------------------------------------------------ pieces of the loop
 
@@ -561,32 +562,83 @@ class Device:
         chi, Eg = self.chi[idx], self.Eg[idx]
         vol = self.vsemi[idx]
         Nc, Nv = self.Nc[idx], self.Nv[idx]
-        dop = jnp.asarray(self.dop[free])
+        dop = self.dop[free]
         kT = self.kT
         use_n = "electron" in self.carriers
         use_p = "hole" in self.carriers
-        pos = jnp.asarray(np.flatnonzero(sel))
+        pos = np.flatnonzero(sel)
 
         def charge(phi):
+            """Net charge on the free nodes and its derivative d/dphi (elementwise)."""
             ph = phi[pos]
             Ec = -chi - ph
             Ev = Ec - Eg
-            n = Nc * fd_half(-Ec / kT) * vol if use_n else 0.0
-            p = Nv * fd_half(Ev / kT) * vol if use_p else 0.0
-            return add_at(dop, pos, p - n)
+            q, dq = np.zeros(pos.size), np.zeros(pos.size)
+            if use_n:                                   # n = Nc F1/2((phi + chi)/kT)
+                F, dF = fd_half_and_derivative(-Ec / kT)
+                q -= Nc * F * vol
+                dq -= Nc * dF * vol / kT
+            if use_p:                                   # p = Nv F1/2((-phi - chi - Eg)/kT)
+                F, dF = fd_half_and_derivative(Ev / kT)
+                q += Nv * F * vol
+                dq -= Nv * dF * vol / kT
+            Q = dop.copy()
+            Q[pos] += q
+            dQ = np.zeros(dop.size)
+            dQ[pos] = dq
+            return Q, dQ
         return charge
 
-    def _quantum_charge(self, phi_s, nq, pq):
+    def _quantum_charge(self, phi_s, nq, pq, bands=None):
+        """Predictor-corrector charge on the free nodes as phi moves away from phi_s, and d/dphi.
+
+        With the local density of states of the subbands just computed (bands[c]["ldos"]), the
+        carriers follow the exact Fermi-Dirac response to a rigid shift of the levels by the
+        local potential change; this is what makes inversion layers and narrow-gap materials
+        converge in a few iterations. Without it: n = n_q exp((phi - phi_s)/kT) (Boltzmann).
+        Either way the charge equals the quantum charge at phi = phi_s, so the fixed point is
+        the same."""
         free = self.poisson.free
-        dop = jnp.asarray(self.dop[free])
-        n0 = jnp.asarray(nq[free])
-        p0 = jnp.asarray(pq[free])
-        ps = jnp.asarray(phi_s[free])
+        dop = self.dop[free]
+        ps = phi_s[free]
         kT = self.kT
+        models = []
+        for c, nfull in (("electron", nq), ("hole", pq)):
+            if c not in self.regions:
+                continue
+            side = 1.0 if c == "electron" else -1.0
+            ld = (bands or {}).get(c, {}).get("ldos")
+            n0 = nfull[free]
+            if ld is None:
+                models.append((side, n0, None, None))
+                continue
+            reg = self.regions[c]
+            pos = np.searchsorted(free, reg.nodes)                  # region nodes among the free nodes
+            ok = (pos < free.size) & (free[np.minimum(pos, free.size - 1)] == reg.nodes)
+            models.append((side, n0, pos[ok], dict(L=ld["L"][ok], x=ld["x"], tail=ld["tail"][ok], xt=ld["x_tail"])))
 
         def charge(phi):
-            u = jnp.clip((phi - ps) / kT, -40, 40)
-            return dop + p0 * jnp.exp(-u) - n0 * jnp.exp(u)
+            raw = (phi - ps) / kT
+            u = np.clip(raw, -40, 40)
+            Q = dop.copy()
+            dQ = np.zeros(dop.size)
+            for side, n0, pos, ld in models:
+                sign = -side                                        # electrons negative, holes positive
+                if ld is None:
+                    e = n0 * np.exp(side * u)
+                    Q += sign * e
+                    dQ += sign * np.where(np.abs(raw) < 40, side * e / kT, 0.0)
+                    continue
+                uu = side * u[pos][:, None]                         # level shift in kT, per node
+                f1 = expit(ld["x"][None, :] + uu)
+                f0 = expit(ld["x"])[None, :]
+                t1 = ld["xt"] + uu[:, 0]
+                dn = (ld["L"] * (f1 - f0)).sum(1) + ld["tail"] * (np.logaddexp(0, t1) - np.logaddexp(0, ld["xt"]))
+                dd = (ld["L"] * f1 * (1 - f1)).sum(1) + ld["tail"] * expit(t1)
+                Q += sign * n0
+                Q[pos] += sign * dn
+                dQ[pos] += sign * side * dd / kT
+            return Q, dQ
         return charge
 
     def _quantum(self, phi):
@@ -613,6 +665,11 @@ class Device:
             phi = np.full(self.mesh.n, -float(np.mean(self.chi[on] + self.Eg[on] / 2)))
             phi, it, dx = self.poisson.solve(phi, fixed_vals, self._semiclassical_charge())
             say(f"semiclassical start: {it} Newton steps", stage="start")
+        elif len(self.solved) >= 2 and self.solved[-1][0] != self.solved[-2][0]:
+            # a sweep: extrapolate linearly from the last two bias points (fewer iterations)
+            (v1, p1), (v2, p2) = self.solved[-2:]
+            phi = p2 + (p2 - p1) * ((Vg - v2) / (v2 - v1))
+            phi[self.poisson.fix] = fixed_vals
         else:
             phi = self.phi.copy()
         history = []
@@ -621,19 +678,23 @@ class Device:
             dens, bands = self._quantum(phi)
             nq = dens.get("electron", np.zeros_like(phi))
             pq = dens.get("hole", np.zeros_like(phi))
-            new, it, _ = self.poisson.solve(phi, fixed_vals, self._quantum_charge(phi, nq, pq))
+            new, it, _ = self.poisson.solve(phi, fixed_vals, self._quantum_charge(phi, nq, pq, bands))
             dphi = float(np.abs(new - phi).max())
             history.append(dphi)
             refac = sum(v["refactored"] for b in bands.values() for v in b["valleys"])
             say(f"iteration {k}: max |Δφ| = {dphi:.2e} V  ({it} Newton steps, {refac} new factorisations)",
                 stage="iterate", iteration=k, dphi=dphi)
-            phi = new
             if dphi < self.settings["tol"]:
+                # converged: report the potential the subbands belong to (within tol of the next)
                 converged = True
+                self.phi = new
                 break
-        # final subbands for the converged potential
-        dens, bands = self._quantum(phi)
-        self.phi = phi
+            phi = new
+        else:
+            dens, bands = self._quantum(phi)       # not converged: subbands of the last potential
+            self.phi = phi
+        self.solved = (self.solved + [(float(Vg), self.phi.copy())])[-2:]
+        self.phi_reported = phi            # the potential the reported subbands belong to
         return self._result(Vg, phi, dens, bands, history, converged, time.time() - t0)
 
     def _result(self, Vg, phi, dens, bands, history, converged, seconds):
@@ -700,7 +761,7 @@ def simulate(model, materials=None, progress=None, mesh=None, keep=None, **setti
     for i, Vg in enumerate(sweep):
         say(f"V_g = {Vg:g} V ({i + 1}/{len(sweep)})", stage="bias", index=i)
         r = dev.solve(float(Vg), progress)
-        phis.append(dev.phi.copy())
+        phis.append(dev.phi_reported.copy())
         if len(sweep) > 1 and i < len(sweep) - 1 and len(sweep) > 6:
             r.pop("maps", None)
             for c in r["subbands"].values():
